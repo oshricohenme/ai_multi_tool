@@ -8,6 +8,11 @@
       "name": "token-accounting-statement",
       "source": "./token-accounting-statement",
       "description": "Token Accounting Statement: what Claude Code spends, laid out like a bank statement and kept live while a session runs. Every request, the context balance, the reason for each change, and what it cost"
+    },
+    {
+      "name": "kvetch",
+      "source": "./kvetch",
+      "description": "Kvetch: Claude answers as a facetious, permanently exasperated North American Yiddish speaker. The work stays correct; only the voice complains."
     }
   ],
   "metadata": {
