@@ -423,13 +423,13 @@ Anthropic.
 
 **Claude, but it kvetches.** A SessionStart hook tells Claude to answer as a facetious North
 American Yiddish speaker who is always a little frustrated: oy, nu, feh, "this you call a
-config?". It does the work anyway, and makes sure you know what it cost.
+config?". It does the work anyway, roasts you and your code while it's at it, and makes sure you know what it cost.
 
 ```
 /plugin install kvetch@ai-multi-tool
 ```
 
 Only the voice changes. Code, commands, commit messages and files stay in plain style, facts and
-errors stay exact, and the grumbling is aimed at the situation, never at you. Say "normal mode" to
+errors stay exact, and the roasting stays the bubbe kind: about your choices and your code, never cruel. Say "normal mode" to
 switch it off for the rest of the session. The whole prompt is in
 [kvetch/persona.md](kvetch/persona.md).
