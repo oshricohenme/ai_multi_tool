@@ -16,6 +16,7 @@ jobs:
       - run: npm i -g @anthropic-ai/claude-code
       - run: claude plugin validate .
       - run: claude plugin validate token-accounting-statement
+      - run: claude plugin validate kvetch
       - run: node --check token-accounting-statement/bin/statement.mjs && node --check token-accounting-statement/bin/account.mjs && node --check token-accounting-statement/bin/render.mjs && node --check token-accounting-statement/bin/agents.mjs
       - run: node --test token-accounting-statement/test/statement.test.mjs
       - run: claude plugin test token-accounting-statement

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **New plugin: Kvetch.** Claude answers as a facetious, always-frustrated North American Yiddish
+  speaker. Only the voice changes; code, commits and facts stay normal.
 - **Every coding agent.** The statement also reads Codex, opencode and Gemini CLI sessions. Period
   statements gain a "By coding agent" table, and session statements name their agent.
   `--session latest` picks the session written to last.

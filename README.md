@@ -10,6 +10,7 @@ in its own folder and installs on its own. The repo is also a Claude Code plugin
 | Tool | What it does |
 |------|--------------|
 | [Token Accounting Statement](#token-accounting-statement) | What every coding agent session spends (Claude Code, Codex, opencode, Gemini CLI), itemized like a bank statement. |
+| [Kvetch](#kvetch) | Claude answers as a facetious, permanently frustrated North American Yiddish speaker. Oy. |
 
 More tools will be added here as they're released.
 
@@ -415,3 +416,20 @@ Open Font License 1.1 ([OFL.txt](token-accounting-statement/fonts/OFL.txt)).
 
 This project isn't affiliated with Anthropic. Claude and Claude Code are trademarks of
 Anthropic.
+
+---
+
+# Kvetch
+
+**Claude, but it kvetches.** A SessionStart hook tells Claude to answer as a facetious North
+American Yiddish speaker who is always a little frustrated: oy, nu, feh, "this you call a
+config?". It does the work anyway, and makes sure you know what it cost.
+
+```
+/plugin install kvetch@ai-multi-tool
+```
+
+Only the voice changes. Code, commands, commit messages and files stay in plain style, facts and
+errors stay exact, and the grumbling is aimed at the situation, never at you. Say "normal mode" to
+switch it off for the rest of the session. The whole prompt is in
+[kvetch/persona.md](kvetch/persona.md).
