@@ -21,7 +21,7 @@ jobs:
       - run: claude plugin test token-accounting-statement
       - run: claude plugin validate factory
       - run: for f in factory/bin/*.mjs; do node --check "$f"; done
-      - run: node --test factory/test/
+      - run: node --test factory/test/*.test.mjs
       - run: shellcheck -s sh install.sh
       - name: install.sh, without Claude Code, into an empty home
         run: |

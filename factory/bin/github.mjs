@@ -113,7 +113,9 @@ export function makeGithub({ repo, project, owner, bot, tokenEnv, exec = ghExec(
       const v = await json(['pr', 'view', String(pr), '-R', repo, '--json', 'state,mergeable,statusCheckRollup'])
       const ok = ['SUCCESS', 'NEUTRAL', 'SKIPPED']
       const checksGreen = (v.statusCheckRollup || []).every(c => ok.includes(c.conclusion || c.state))
-      return { state: v.state, mergeable: v.mergeable === 'MERGEABLE', checksGreen }
+      // mergeable: null while GitHub is still computing it (UNKNOWN), so callers don't mistake it for a conflict.
+      const mergeable = v.mergeable === 'MERGEABLE' ? true : v.mergeable === 'CONFLICTING' ? false : null
+      return { state: v.state, mergeable, checksGreen }
     },
     async mergePr(pr, method = 'squash') {
       await run(['pr', 'merge', String(pr), '-R', repo, `--${method}`])

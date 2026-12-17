@@ -1,0 +1,426 @@
+// The engine loop: reads issues, applies owner commands, pulls new work into free seats, and walks each issue
+// through factory.yml. Every decision is a lookup in the YAML; models only do the agent steps.
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawn, execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { render } from './template.mjs'
+import { resolveStep, nextStep, enter } from './route.mjs'
+import { newState } from './state.mjs'
+import { buildRun, parseResult } from './agents.mjs'
+import { runDir } from './runs.mjs'
+import { isInline, kindOf } from './config.mjs'
+
+const TAIL = 4000
+const tail = s => String(s ?? '').slice(-TAIL)
+const isTrackerError = err => err?.name === 'TrackerError'
+class Stopped extends Error {}
+
+// Start an agent CLI; stdout is kept for parseResult, stdout and stderr go to the run's log file.
+export function spawnProcess(argv, { cwd, env, logFile }) {
+  const child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+  let stdout = '', closed = false
+  const log = logFile ? fs.openSync(logFile, 'a', 0o600) : null
+  const write = d => { if (log !== null && !closed) fs.writeSync(log, String(d)) }
+  child.stdout.on('data', d => { stdout += d; write(d) })
+  child.stderr.on('data', write)
+  const done = new Promise(resolve => {
+    const end = code => { if (closed) return; if (log !== null) fs.closeSync(log); closed = true; resolve({ code, stdout }) }
+    child.on('error', e => { write(e.message); end(127) })
+    child.on('close', end)
+  })
+  const kill = () => { try { process.kill(-child.pid, 'SIGTERM') } catch {} try { child.kill('SIGTERM') } catch {} }
+  return { done, kill }
+}
+
+// Files changed in a worktree against the base branch, including untracked ones.
+export function gitFiles(cwd, base) {
+  const git = args => new Promise(r => execFile('git', args, { cwd }, (e, out) => r(e ? [] : out.split('\n').filter(Boolean))))
+  return Promise.all([git(['diff', '--name-only', base]), git(['ls-files', '--others', '--exclude-standard'])]).then(([a, b]) => [...new Set([...a, ...b])])
+}
+
+export function createEngine({ config, tracker, home, repoDir, startMcp, runCommand, spawnAgent = spawnProcess, now = Date.now,
+  log = () => {}, pluginDir, listFiles = gitFiles, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  const entries = new Map()   // issue number -> entry
+  const noState = new Set()   // open issues matching pick that have no state yet
+  const notedUnreadable = new Set()
+  const events = []
+  const pending = new Set()
+  const statusToken = randomBytes(24).toString('hex')
+  let mcp = null, paused = false, stopping = false, ticking = null, spendUsd = 0
+
+  const iso = () => new Date(now()).toISOString()
+  const event = (issue, text) => {
+    events.unshift({ at: iso(), issue, text })
+    if (events.length > 200) events.length = 200
+    log(`${issue ? '#' + issue + ' ' : ''}${text}`)
+  }
+  const flat = i => ({ number: i.number, title: i.title, body: i.body || '', labels: i.labels || [], createdAt: i.createdAt })
+  const busyAgents = () => [...entries.values()].filter(e => e.live?.agent).length
+  const isWaiting = s => s.gate === 'waiting'
+  const inFlight = () => [...entries.values()].filter(e => { const s = e.state; return s.step !== 'done' && !isWaiting(s) && !s.blocked && !s.paused }).length
+  const worktreePath = e => path.resolve(repoDir, config.worktree.root, e.state.branch)
+  const cwdOf = e => fs.existsSync(worktreePath(e)) ? worktreePath(e) : repoDir
+  const promptText = p => isInline(p) ? p : config.prompts[p]
+  const lastOutcome = s => s.path.length ? s.path.at(-1).split(':').pop() : null
+  const track = p => { pending.add(p); p.finally(() => pending.delete(p)); return p }
+
+  function context(e, extra = {}) {
+    const s = e.state
+    const steps = {}
+    for (const [k, v] of Object.entries(s.outcomes)) steps[k] = { ...v, output: e.outputs[k] || '' }
+    for (const [k, v] of Object.entries(e.outputs)) steps[k] ??= { output: v }
+    return { issue: e.issue, branch: s.branch, base: config.worktree.base, worktree: worktreePath(e), pr: s.pr,
+      steps, command: s.command || {}, answer: s.answer || '', until: e.until || {}, ...extra }
+  }
+
+  async function facts(e, { outcome = null, output = '' } = {}) {
+    const wt = worktreePath(e)
+    const files = fs.existsSync(wt) ? await listFiles(wt, config.worktree.base) : []
+    return { labels: e.issue.labels, title: e.issue.title, body: e.issue.body, files, outcome, visit: e.state.visits[e.state.step] || 0, output }
+  }
+
+  const condLog = e => path.join(runDir(home, config.tracker.repo, e.n, 'conditions', 0), 'cmd.log')
+  const runCmd = e => async cmd => (await runCommand({ cmd, cwd: cwdOf(e), timeoutMs: 60000, logFile: condLog(e) })).code === 0
+
+  async function save(e) {
+    try {
+      e.commentId = await tracker.writeState(e.n, e.state, e.commentId)
+      e.dirty = false
+      return true
+    } catch (err) {
+      e.dirty = true
+      event(e.n, `could not save state: ${err.message}`)
+      return false
+    }
+  }
+  function setLane(e) {
+    const lane = config.tracker.lanes?.[e.state.step]
+    if (lane) tracker.setLane(e.n, lane).catch(err => event(e.n, `could not move the card: ${err.message}`))
+  }
+
+  // Route an outcome to the next step and record it.
+  async function finish(e, step, outcome, notes = '', output = '') {
+    const s = e.state, name = s.step
+    s.running = null
+    s.path.push(`${name}:${outcome}`)
+    s.outcomes[name] = { outcome, notes: String(notes).slice(0, 2000), at: iso() }
+    e.outputs[name] = tail(output)
+    const next = await nextStep(step, outcome, await facts(e, { outcome, output }), runCmd(e))
+    if (!next) {
+      s.blocked = `${outcome} at ${name}`
+      event(e.n, `blocked: ${s.blocked}`)
+      await save(e)
+      await tracker.comment(e.n, `**Factory:** blocked (${s.blocked}). The workflow has no next step for this outcome. Fix the cause, then comment \`/unblock\` to run \`${name}\` again.${notes ? '\n\n> ' + String(notes).slice(0, 500) : ''}`).catch(() => {})
+      return
+    }
+    s.step = next
+    s.fresh = true
+    s.gate = null
+    event(e.n, `${name}: ${outcome} -> ${next}`)
+    await save(e)
+    setLane(e)
+    if (next === 'done') await tracker.comment(e.n, `**Factory:** done. Path: ${s.path.join(' -> ')}`).catch(() => {})
+  }
+
+  // Write 'running' before anything starts, so a crash re-enters the step instead of starting it twice.
+  async function begin(e, name, before) {
+    e.state.running = { step: name, runId: randomBytes(6).toString('hex'), startedAt: iso() }
+    if (await save(e)) return true
+    Object.assign(e.state, before, { running: null })
+    e.held = true
+    return false
+  }
+
+  async function runAgent(e, name, profile, promptName, outcomes, resume) {
+    const s = e.state
+    const sessionId = resume ? (s.sessions[profile.name] ?? null) : null
+    const round = e.until?.round || 0
+    const dir = runDir(home, config.tracker.repo, e.n, name, (s.visits[name] || 1) * 100 + round)
+    const ctx = context(e)
+    const run = { runId: s.running?.runId, issue: e.n, step: name, outcomes, reported: false, result: null }
+    run.payload = { issue: ctx.issue, step: name, prompt: render(promptText(promptName), ctx).text, outcomes, worktree: cwdOf(e),
+      branch: s.branch, base: ctx.base, pr: s.pr, until: e.until || null, command: s.command || null, answer: s.answer || null }
+    const token = mcp.issueToken(run)
+    const { argv, env, files } = buildRun(profile, { prompt: render(config.prompts.bootstrap, ctx).text, sessionId, mcpUrl: mcp.url, token,
+      mcpConfigFile: path.join(dir, 'mcp.json'), pluginDir, tokenEnv: config.tracker.token_env })
+    for (const [f, c] of Object.entries(files)) fs.writeFileSync(f, c, { mode: 0o600 })
+    e.agentName = profile.name
+    e.startedAt = iso()
+    event(e.n, `${name}: started ${profile.name}`)
+    const proc = spawnAgent(argv, { cwd: cwdOf(e), env, logFile: path.join(dir, 'agent.log') })
+    e.kill = proc.kill
+    const timer = setTimer(() => { event(e.n, `${name}: timed out`); proc.kill() }, config.steps[name].timeoutMs)
+    const { stdout } = await proc.done
+    clearTimer(timer)
+    mcp.revoke(token)
+    e.kill = null
+    if (stopping) throw new Stopped()
+    const r = parseResult(profile, stdout)
+    if (r.sessionId) s.sessions[profile.name] = r.sessionId
+    if (r.costUsd) spendUsd += r.costUsd
+    return run.result || { outcome: 'failed', notes: 'the agent exited without calling report' }
+  }
+
+  async function runStep(e) {
+    const s = e.state, name = s.step, raw = config.steps[name]
+    const step = await resolveStep(raw, await facts(e, { outcome: lastOutcome(s) }), runCmd(e), config.agents)
+    const before = { visits: s.visits, fresh: s.fresh }
+    if (s.fresh) {
+      const r = enter(s.visits, name, step)
+      s.visits = r.visits
+      s.fresh = false
+      s.untilRounds[name] = 0
+      e.until = null
+      if (r.exhausted) return finish(e, step, 'exhausted')
+    }
+    const kind = kindOf(raw)
+    if (kind === 'run') {
+      if (!await begin(e, name, before)) return
+      const dir = runDir(home, config.tracker.repo, e.n, name, s.visits[name])
+      const r = await runCommand({ cmd: render(step.run, context(e)).text, cwd: cwdOf(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, 'run.log') })
+      if (stopping) throw new Stopped()
+      return finish(e, step, r.code === 0 ? 'pass' : 'fail', r.timedOut ? 'timed out' : '', r.output)
+    }
+    if (kind === 'agent') {
+      if (!await begin(e, name, before)) return
+      if (!step.until) {
+        const r = await runAgent(e, name, step.agent, step.prompt, step.outcomes || ['done'], step.session === 'continue')
+        return finish(e, step, r.outcome, r.notes)
+      }
+      for (let round = 1; ; round++) {
+        s.untilRounds[name] = round
+        e.until = { ...(e.until || {}), round, max: step.until.max }
+        const r = await runAgent(e, name, step.agent, step.prompt, ['done'], round > 1 || step.session === 'continue')
+        if (r.outcome !== 'done') return finish(e, step, r.outcome, r.notes)
+        const dir = runDir(home, config.tracker.repo, e.n, name, s.visits[name])
+        const chk = await runCommand({ cmd: render(step.until.check, context(e)).text, cwd: cwdOf(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, `check-${round}.log`) })
+        if (stopping) throw new Stopped()
+        e.until = { round, max: step.until.max, output: tail(chk.output) }
+        if (chk.code === 0) return finish(e, step, 'met', r.notes, chk.output)
+        if (round >= step.until.max) return finish(e, step, 'exhausted', r.notes, chk.output)
+        event(e.n, `${name}: check failed, round ${round + 1} of ${step.until.max}`)
+      }
+    }
+    if (kind === 'wait') {
+      s.gate = 'waiting'
+      event(e.n, `${name}: waiting for ${[].concat(raw.wait?.command || ['/answer', '/unblock']).join(' or ')}`)
+      await save(e)
+      return setLane(e)
+    }
+    if (kind === 'pr_open') {
+      const o = raw.pr_open || {}
+      let pr = s.pr || await tracker.prForBranch(s.branch)
+      if (!pr) pr = await tracker.openPr({ branch: s.branch, base: config.worktree.base,
+        title: render(o.title ?? '{{issue.title}}', context(e)).text, body: render(o.body ?? 'Issue #{{issue.number}}', context(e)).text })
+      s.pr = pr
+      return finish(e, step, 'opened')
+    }
+    if (kind === 'pr_merge') {
+      const pm = raw.pr_merge || {}
+      if (!s.pr) s.pr = await tracker.prForBranch(s.branch)
+      if (!s.pr) return finish(e, step, 'failed', 'no open pull request for ' + s.branch)
+      if (pm.approve === 'human' && s.gate !== 'approved') {
+        s.gate = 'waiting'
+        event(e.n, `${name}: waiting for /pass on PR #${s.pr}`)
+        await save(e)
+        return setLane(e)
+      }
+      if (pm.approve === 'agent' && s.gate !== 'approved') {
+        if (!await begin(e, name, before)) return
+        const profile = typeof pm.reviewer === 'string' ? { name: pm.reviewer, ...config.agents[pm.reviewer] } : { name: 'reviewer', ...pm.reviewer }
+        const r = await runAgent(e, name, profile, pm.prompt || 'merge_review', ['ready', 'changes'], false)
+        if (r.outcome !== 'ready') return finish(e, step, r.outcome, r.notes)
+        s.gate = 'approved'
+        s.running = null
+      }
+      const st = await tracker.prStatus(s.pr)
+      if (st.state === 'MERGED') return finish(e, step, 'merged')
+      const req = pm.require || ['checks_green', 'mergeable']
+      if (req.includes('mergeable') && st.mergeable === false) return finish(e, step, 'conflict')
+      if ((req.includes('mergeable') && st.mergeable === null) || (req.includes('checks_green') && !st.checksGreen)) {
+        e.held = true  // look again next tick
+        return
+      }
+      await tracker.mergePr(s.pr, pm.method || 'squash')
+      return finish(e, step, 'merged')
+    }
+    s.blocked = `step '${name}' has no kind`
+    await save(e)
+  }
+
+  function advance(e) {
+    if (paused || stopping || e.live || e.held || e.refreshing || e.unreadable) return
+    const s = e.state
+    if (s.step === 'done' || s.blocked || s.paused || isWaiting(s)) return
+    const raw = config.steps[s.step]
+    if (!raw) { s.blocked = `unknown step '${s.step}'`; track(save(e)); return }
+    const needsAgent = kindOf(raw) === 'agent' || (kindOf(raw) === 'pr_merge' && raw.pr_merge?.approve === 'agent' && s.gate !== 'approved')
+    if (needsAgent && busyAgents() >= config.seats.agents) return
+    e.live = { agent: needsAgent, step: s.step }
+    track(runStep(e)
+      .catch(err => {
+        if (err instanceof Stopped) return
+        if (isTrackerError(err)) { e.held = true; event(e.n, `${s.step}: tracker error, will retry: ${err.message}`) }
+        else { event(e.n, `${s.step}: engine error: ${err.message}`); s.running = null; s.blocked = `engine error at ${s.step}`; return save(e) }
+      })
+      .finally(() => { e.live = null; e.agentName = null; e.startedAt = null; if (!stopping) advanceAll() }))
+  }
+  function advanceAll() { for (const e of entries.values()) advance(e) }
+
+  async function applyCommands(e, issue) {
+    const cmds = tracker.ownerCommands(issue)
+    if (!cmds.length || e.state.step === 'done') return
+    const s = e.state
+    for (const c of cmds) {
+      const raw = config.steps[s.step] || {}
+      const kind = kindOf(raw)
+      if (c.name === '/hold') s.paused = true
+      else if (c.name === '/resume') s.paused = false
+      else if (c.name === '/pass' && kind === 'pr_merge' && isWaiting(s)) s.gate = 'approved'
+      else if (c.name === '/unblock' && s.blocked) { s.blocked = null; s.fresh = true }
+      else if (kind === 'wait' && isWaiting(s) && [].concat(raw.wait?.command || ['/answer', '/unblock']).includes(c.name)) {
+        s.answer = c.text
+        s.gate = null
+        await finish(e, raw, 'done', c.text)
+      } else if (config.commands[c.name]?.goto) {
+        s.step = config.commands[c.name].goto
+        s.fresh = true
+        s.gate = null
+        s.blocked = null
+        s.command = { name: c.name, text: c.text }
+        s.path.push(c.name)
+      } else {
+        event(e.n, `ignored ${c.name}: nothing here takes it`)
+        await tracker.comment(e.n, `**Factory:** \`${c.name}\` does nothing at step \`${s.step}\`.`).catch(() => {})
+      }
+      event(e.n, `owner: ${c.name}${c.text ? ' ' + c.text : ''}`)
+    }
+    if (!await save(e)) return
+    for (const c of cmds) await tracker.react(c.commentId, 'rocket')
+  }
+
+  function unreadable(n) {
+    if (notedUnreadable.has(n)) return
+    notedUnreadable.add(n)
+    event(n, 'state comment is unreadable')
+    return tracker.comment(n, '**Factory:** the state comment is unreadable; fix or delete it to resume.')
+  }
+
+  async function refresh(e) {
+    e.refreshing = true
+    try {
+      const r = await tracker.readState(e.n)
+      if (r.error) { e.unreadable = true; return unreadable(e.n) }
+      e.unreadable = false
+      notedUnreadable.delete(e.n)
+      e.issue = flat(r.issue)
+      if (!r.state) {
+        if (e.dirty) return save(e)
+        entries.delete(e.n)   // someone deleted the state comment: the issue starts over
+        return
+      }
+      if (!e.dirty) { e.state = r.state; e.commentId = r.commentId }
+      await applyCommands(e, r.issue)
+      if (e.dirty) await save(e)
+    } finally { e.refreshing = false }
+  }
+
+  function entry(issue, state, commentId) {
+    return { n: issue.number, issue: flat(issue), state, commentId, live: null, outputs: {}, until: null, lastStatus: null, agentName: null, startedAt: null }
+  }
+
+  async function adopt(i, r) {
+    const e = entry(r.issue, r.state, r.commentId)
+    entries.set(i.number, e)
+    if (e.state.step === 'done') return
+    if (e.state.running) {
+      event(i.number, `re-entering ${e.state.running.step} after a restart`)
+      e.state.running = null
+      e.state.fresh = true
+      e.dirty = true
+    }
+    e.refreshing = true
+    try { await applyCommands(e, r.issue); if (e.dirty) await save(e) } finally { e.refreshing = false }
+  }
+
+  function ordered(found) {
+    const newest = [].concat(config.tracker.order || []).includes('newest')
+    return [...found].sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) * (newest ? -1 : 1) || a.number - b.number)
+  }
+
+  async function tick() {
+    if (ticking) return ticking
+    ticking = (async () => {
+      try {
+        for (const e of entries.values()) e.held = false
+        const found = ordered(await tracker.findIssues(config.tracker.pick))
+        for (const e of [...entries.values()]) if (!e.live && e.state.step !== 'done') await refresh(e)
+        for (const i of found) {
+          if (entries.has(i.number) || noState.has(i.number)) continue
+          const r = await tracker.readState(i.number)
+          if (r.error) { await unreadable(i.number); continue }
+          notedUnreadable.delete(i.number)
+          if (r.state) await adopt(i, r)
+          else noState.add(i.number)
+        }
+        const open = new Set(found.map(i => i.number))
+        for (const n of noState) if (!open.has(n)) noState.delete(n)
+        for (const i of found) {
+          if (!noState.has(i.number)) continue
+          if (paused || inFlight() >= config.seats.issues || busyAgents() >= config.seats.agents) break
+          const branch = render(config.worktree.branch, { issue: i }).text
+          const e = entry(i, { ...newState(i.number, config.start, branch), fresh: true }, null)
+          if (!await save(e)) break
+          entries.set(i.number, e)
+          noState.delete(i.number)
+          event(i.number, `picked up: ${i.title}`)
+          setLane(e)
+        }
+      } catch (err) {
+        event(null, isTrackerError(err) ? `tracker: ${err.message}` : `engine: ${err.message}`)
+      } finally {
+        ticking = null
+      }
+      advanceAll()
+    })()
+    return ticking
+  }
+
+  function snapshot() {
+    return {
+      paused, spendUsd,
+      seats: { agents: config.seats.agents, busy: busyAgents(), issues: config.seats.issues, inFlight: inFlight() },
+      issues: [...entries.values()].map(e => ({
+        number: e.n, title: e.issue.title, step: e.state.step, visit: e.state.visits[e.state.step] || 0, running: !!e.live,
+        blocked: e.state.blocked, waiting: isWaiting(e.state) ? e.state.step : null, paused: e.state.paused, pr: e.state.pr,
+        agent: e.live?.agent ? e.agentName : null, startedAt: e.startedAt, lastStatus: e.lastStatus, path: e.state.path,
+      })),
+      events: events.slice(),
+    }
+  }
+
+  return {
+    tick, snapshot,
+    async idle() { while (pending.size || ticking) await Promise.allSettled([...pending, ticking]) },
+    pause(on) { paused = !!on; event(null, paused ? 'paused' : 'resumed'); if (!paused) advanceAll() },
+    async start() {
+      mcp = await startMcp({
+        handlers: {
+          getStep: run => run.payload,
+          status: (run, st) => { const e = entries.get(run.issue); if (e) e.lastStatus = { ...st, at: iso() } },
+          report: (run, r) => { run.result = r; event(run.issue, `${run.step}: reported ${r.outcome}`) },
+        },
+        statusToken, statusJson: () => snapshot(),
+      })
+      event(null, 'engine started')
+      return { mcpUrl: mcp.url, port: mcp.port, statusToken }
+    },
+    async stop() {
+      stopping = true
+      for (const e of entries.values()) e.kill?.()
+      await Promise.allSettled([...pending])
+      if (mcp) await mcp.close()
+    },
+  }
+}

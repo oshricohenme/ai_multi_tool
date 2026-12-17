@@ -108,4 +108,6 @@ test('prStatus reads mergeable and checks', async () => {
   assert.deepEqual(await gh(rec).prStatus(42), { state: 'OPEN', mergeable: true, checksGreen: true })
   const rec2 = recorder([['pr view', { stdout: JSON.stringify({ state: 'OPEN', mergeable: 'CONFLICTING', statusCheckRollup: [{ conclusion: 'FAILURE' }] }) }]])
   assert.deepEqual(await gh(rec2).prStatus(42), { state: 'OPEN', mergeable: false, checksGreen: false })
+  const rec3 = recorder([['pr view', { stdout: JSON.stringify({ state: 'OPEN', mergeable: 'UNKNOWN', statusCheckRollup: [] }) }]])
+  assert.equal((await gh(rec3).prStatus(42)).mergeable, null)
 })
