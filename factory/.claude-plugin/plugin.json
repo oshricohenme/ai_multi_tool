@@ -1,0 +1,19 @@
+{
+  "name": "factory",
+  "version": "0.1.0",
+  "description": "Software factory engine: runs your factory.yml workflow over GitHub issues with headless coding agents. The engine orchestrates; models only write code.",
+  "author": {
+    "name": "Oshri Cohen"
+  },
+  "homepage": "https://github.com/oshricohenme/ai_multi_tool",
+  "repository": "https://github.com/oshricohenme/ai_multi_tool",
+  "license": "MIT",
+  "keywords": [
+    "factory",
+    "workflow",
+    "orchestration",
+    "agents",
+    "github",
+    "yaml"
+  ]
+}

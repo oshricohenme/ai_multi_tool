@@ -8,6 +8,11 @@
       "name": "token-accounting-statement",
       "source": "./token-accounting-statement",
       "description": "Token Accounting Statement: what Claude Code spends, laid out like a bank statement and kept live while a session runs. Every request, the context balance, the reason for each change, and what it cost"
+    },
+    {
+      "name": "factory",
+      "source": "./factory",
+      "description": "Software factory engine: runs your factory.yml workflow over GitHub issues with headless coding agents. The engine orchestrates; models only write code."
     }
   ],
   "metadata": {

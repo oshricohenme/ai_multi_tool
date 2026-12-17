@@ -1,0 +1,46 @@
+name: test-lifecycle
+tracker:
+  kind: github
+  repo: o/r
+  owner: me
+  pick: "label:approved"
+agents:
+  designer: { cli: claude, model: opus }
+  coder: { cli: claude, model: sonnet }
+  reviewer: { cli: codex }
+  media: { cli: claude, model: opus, effort: high }
+start: setup
+steps:
+  setup: { run: "git worktree add {{worktree}} -b {{branch}}", next: { pass: design, fail: design } }
+  design:
+    agent: designer
+    prompt: design
+    outcomes: [designed, blocked]
+    next: { designed: code, blocked: wait_owner }
+  code:
+    choose:
+      - when: { labels: [image, video] }
+        agent: media
+        prompt: code_media
+      - else: { agent: coder, prompt: code }
+    next: open_pr
+  open_pr: { pr_open: { title: "{{issue.title}} (#{{issue.number}})" }, next: { opened: self_qa } }
+  self_qa: { run: "npm test", max_visits: 3, next: { pass: review, fail: fix, exhausted: finisher } }
+  fix: { agent: coder, session: continue, prompt: fix, next: self_qa }
+  finisher: { agent: designer, prompt: finisher, next: review }
+  review:
+    agent: reviewer
+    prompt: review
+    outcomes: [ready, changes]
+    max_visits: 3
+    next: { ready: merge, changes: fix, exhausted: finisher }
+  wait_owner: { wait: { command: [/answer, /unblock] }, next: design }
+  merge: { pr_merge: { approve: human, method: squash }, next: { merged: done } }
+prompts:
+  bootstrap: "Use the factory-step skill."
+  design: "Design issue {{issue.number}}."
+  code: "Code it."
+  code_media: "Code the media."
+  fix: "Fix it."
+  finisher: "Finish it."
+  review: "Review it."
