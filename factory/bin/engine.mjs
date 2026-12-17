@@ -80,8 +80,11 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
     return { labels: e.issue.labels, title: e.issue.title, body: e.issue.body, files, outcome, visit: e.state.visits[e.state.step] || 0, output }
   }
 
+  // Issue facts for shell commands travel as environment variables, so text from the issue is never parsed by the shell.
+  const runEnv = e => ({ FACTORY_ISSUE: String(e.n), FACTORY_TITLE: e.issue.title, FACTORY_BRANCH: e.state.branch,
+    FACTORY_BASE: config.worktree.base, FACTORY_WORKTREE: worktreePath(e), FACTORY_PR: e.state.pr ? String(e.state.pr) : '' })
   const condLog = e => path.join(runDir(home, config.tracker.repo, e.n, 'conditions', 0), 'cmd.log')
-  const runCmd = e => async cmd => (await runCommand({ cmd, cwd: cwdOf(e), timeoutMs: 60000, logFile: condLog(e) })).code === 0
+  const runCmd = e => async cmd => (await runCommand({ cmd, cwd: cwdOf(e), env: runEnv(e), timeoutMs: 60000, logFile: condLog(e) })).code === 0
 
   async function save(e) {
     try {
@@ -178,7 +181,7 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
     if (kind === 'run') {
       if (!await begin(e, name, before)) return
       const dir = runDir(home, config.tracker.repo, e.n, name, s.visits[name])
-      const r = await runCommand({ cmd: render(step.run, context(e)).text, cwd: cwdOf(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, 'run.log') })
+      const r = await runCommand({ cmd: render(step.run, context(e)).text, cwd: cwdOf(e), env: runEnv(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, 'run.log') })
       if (stopping) throw new Stopped()
       return finish(e, step, r.code === 0 ? 'pass' : 'fail', r.timedOut ? 'timed out' : '', r.output)
     }
@@ -194,7 +197,7 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
         const r = await runAgent(e, name, step.agent, step.prompt, ['done'], round > 1 || step.session === 'continue')
         if (r.outcome !== 'done') return finish(e, step, r.outcome, r.notes)
         const dir = runDir(home, config.tracker.repo, e.n, name, s.visits[name])
-        const chk = await runCommand({ cmd: render(step.until.check, context(e)).text, cwd: cwdOf(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, `check-${round}.log`) })
+        const chk = await runCommand({ cmd: render(step.until.check, context(e)).text, cwd: cwdOf(e), env: runEnv(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, `check-${round}.log`) })
         if (stopping) throw new Stopped()
         e.until = { round, max: step.until.max, output: tail(chk.output) }
         if (chk.code === 0) return finish(e, step, 'met', r.notes, chk.output)

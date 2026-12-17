@@ -1,0 +1,192 @@
+# factory.yml: the workflow the factory engine runs. Every step, route and prompt the engine uses is here.
+# Validate with: factory validate
+#
+# Templates: {{issue.number}}, {{issue.title}}, {{issue.body}}, {{branch}}, {{base}}, {{worktree}}, {{pr}},
+#   {{steps.<step>.outcome}}, {{steps.<step>.notes}}, {{steps.<step>.output | tail 80}}, {{command.text}}, {{answer}},
+#   {{until.round}}, {{until.output | tail 80}}.
+# Shell steps (run, until.check, when.cmd) get the same facts as environment variables: FACTORY_ISSUE, FACTORY_TITLE,
+#   FACTORY_BRANCH, FACTORY_BASE, FACTORY_WORKTREE, FACTORY_PR. Use those in commands, never {{issue.title}} or
+#   {{issue.body}}: issue text is not yours and must not be parsed by the shell.
+
+tracker:
+  kind: github
+  repo: OWNER/REPO
+  owner: OWNER_LOGIN            # only this account's /commands count
+  token_env: FACTORY_GH_TOKEN   # the bot account's token; agents never get it
+  pick: "label:approved"
+  order: [oldest]
+  # project: 3                  # a GitHub Project (or "someone/3") whose Status field follows the steps below
+  lanes:
+    setup: Building
+    design: Building
+    code: Building
+    review: In review
+    merge: In PR
+    done: Done
+
+poll: 60s
+seats:
+  agents: 9     # coding agents at work at once
+  issues: 18    # issues in flight; waiting and blocked ones don't count
+
+worktree:
+  root: ../worktrees
+  branch: "issue-{{issue.number}}"
+  base: main
+
+agents:
+  designer: { cli: claude, model: opus, effort: high }
+  coder: { cli: claude, model: sonnet }
+  media: { cli: claude, model: opus, effort: high }
+  reviewer: { cli: codex, effort: high }
+
+start: setup
+
+steps:
+  setup:
+    run: 'test -d "$FACTORY_WORKTREE" || { git fetch -q origin "$FACTORY_BASE" && { git worktree add -q -b "$FACTORY_BRANCH" "$FACTORY_WORKTREE" "origin/$FACTORY_BASE" || git worktree add -q "$FACTORY_WORKTREE" "$FACTORY_BRANCH"; }; }'
+    next: { pass: design, fail: wait_owner }
+
+  design:
+    agent: designer
+    prompt: design
+    outcomes: [designed, blocked]
+    next: { designed: code, blocked: wait_owner }
+
+  wait_owner:
+    wait: { command: [/answer, /unblock] }
+    next: design
+
+  code:
+    choose:
+      - when: { labels: [image, video] }
+        agent: media
+        prompt: code_media
+      - else: { agent: coder, prompt: code }
+    next: commit
+
+  commit:
+    run: 'git diff --cached --quiet || git commit -q -m "factory: issue #$FACTORY_ISSUE"'
+    next: { pass: push, fail: fix }
+
+  push:
+    run: 'git push -q -u origin "$FACTORY_BRANCH"'
+    next: { pass: open_pr, fail: wait_owner }
+
+  open_pr:
+    pr_open:
+      title: "{{issue.title}}"
+      body: "Issue #{{issue.number}}. Built by the factory."
+    next: { opened: self_qa }
+
+  self_qa:
+    run: npm test --silent     # your targeted test command
+    timeout: 20m
+    max_visits: 4
+    next: { pass: review, fail: fix, exhausted: finisher }
+
+  fix:
+    agent: coder
+    session: continue
+    prompt: fix
+    next: commit
+
+  review:
+    agent: reviewer
+    prompt: review
+    outcomes: [ready, changes]
+    max_visits: 3
+    next: { ready: merge, changes: fix, exhausted: finisher }
+
+  finisher:
+    agent: designer
+    prompt: finisher
+    max_visits: 1
+    next: { done: commit, exhausted: wait_owner }
+
+  merge:
+    pr_merge:
+      approve: human            # human: waits for /pass · auto: merges when require holds · agent: runs merge_review
+      method: squash
+      require: [checks_green, mergeable]
+    next: { merged: done, conflict: fix }
+
+# Owner comment commands besides the built-ins (/hold, /resume, /pass, /answer, /unblock).
+commands:
+  /fix: { goto: fix }
+  /redesign: { goto: design }
+
+prompts:
+  bootstrap: |
+    You are one worker in a software factory. The factory engine runs the workflow; you do one step of it.
+
+    1. Call the factory MCP tool get_step first. It gives you the issue, your step's instructions, the outcomes you may
+       report, and the worktree to work in. Do only that step.
+    2. Call status at every change of activity (reading, editing, testing, reviewing) and at least every 60 seconds,
+       with one short line saying what you are doing.
+    3. Never run git commit, git push, gh, or the full test suite. The engine commits, pushes, opens pull requests and
+       runs the suite. Targeted tests for the code you touch are fine.
+    4. Stage the files you changed with git add <file> ... Never git add -A or git add .
+    5. If you have to assume something, say so in the report notes. If only the owner can answer a product question,
+       write the question in the notes and report blocked (when blocked is allowed), or make the safest choice.
+    6. Call report exactly once with one of the allowed outcomes and short notes, then stop.
+
+  design: |
+    Design issue #{{issue.number}}: {{issue.title}}
+
+    {{issue.body}}
+
+    {{command.text}}
+
+    Read the code this touches. Write the design to .factory/design.md in the worktree: what changes, which files, the
+    tests that prove it, and anything you assumed. Do not write product code. Do not stage .factory/.
+    Report designed, or blocked with the question only the owner can answer.
+
+  code: |
+    Build issue #{{issue.number}}: {{issue.title}}
+
+    {{issue.body}}
+
+    The design is in .factory/design.md. Follow it. Write the tests first, then the code, and run only the targeted
+    tests for what you changed. Stage your files. Report done with a short summary of what changed.
+
+  code_media: |
+    Build issue #{{issue.number}}: {{issue.title}}. It involves images or video.
+
+    {{issue.body}}
+
+    The design is in .factory/design.md. Check media formats, sizes and fallbacks, and test with a real sample file.
+    Run only the targeted tests. Stage your files. Report done with a short summary.
+
+  fix: |
+    Fix issue #{{issue.number}} on branch {{branch}}.
+
+    Owner request (if any): {{command.text}}
+    Review notes (if any): {{steps.review.notes}}
+    Last test output (if any):
+    {{steps.self_qa.output | tail 80}}
+    Commit output (if any):
+    {{steps.commit.output | tail 40}}
+
+    Fix exactly what is listed, nothing else. Run the targeted tests. Stage your files. Report done.
+
+  review: |
+    Review pull request #{{pr}} for issue #{{issue.number}}: {{issue.title}}
+
+    Compare the branch {{branch}} with {{base}}. Check correctness, tests for the change, and that it does what the
+    issue asks. Do not edit files. Report ready, or changes with a numbered list of what must change in the notes.
+
+  merge_review: |
+    Pull request #{{pr}} for issue #{{issue.number}} is about to merge into {{base}}. Check the diff once more for
+    anything that would break {{base}}. Do not edit files. Report ready, or changes with the reasons in the notes.
+
+  finisher: |
+    Issue #{{issue.number}} is stuck after several fix or review rounds.
+
+    Review notes: {{steps.review.notes}}
+    Last test output:
+    {{steps.self_qa.output | tail 80}}
+
+    Find the root cause, fix it properly, run the targeted tests, stage your files and report done.
+
+schedules: []

@@ -78,6 +78,22 @@ test('happy path', async t => {
   assert.equal(tracker.prs.get(100).title, 'Add export')
 })
 
+test('run steps get issue facts as environment variables, not in the command text', async t => {
+  const seen = []
+  const run = async ({ cmd, env }) => { seen.push({ cmd, env }); return { code: 0, output: '', timedOut: false } }
+  const steps = { push: { run: 'git push origin "$FACTORY_BRANCH"', next: { pass: 'done', fail: 'done' } } }
+  const { engine, tracker } = await setup(config(steps), [{ number: 7, title: 'x"; rm -rf ~; echo "' }], { runCommand: run })
+  t.after(() => engine.stop())
+  await drive(engine, () => tracker.stateOf(7)?.step === 'done')
+  const r = seen.find(s => s.cmd.startsWith('git push'))
+  assert.equal(r.cmd, 'git push origin "$FACTORY_BRANCH"')
+  assert.equal(r.env.FACTORY_ISSUE, '7')
+  assert.equal(r.env.FACTORY_BRANCH, 'issue-7')
+  assert.equal(r.env.FACTORY_TITLE, 'x"; rm -rf ~; echo "')
+  assert.equal(r.env.FACTORY_BASE, 'main')
+  assert.ok('FACTORY_WORKTREE' in r.env && 'FACTORY_PR' in r.env)
+})
+
 test('fix loop is bounded by max_visits', async t => {
   const steps = {
     review: { agent: 'reviewer', prompt: 'p', outcomes: ['ready', 'changes'], next: { ready: 'done', changes: 'fix' } },
