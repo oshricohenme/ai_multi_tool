@@ -16,14 +16,14 @@ function sandbox() {
     '#!/bin/sh',
     'case "$*" in',
     '  "repo view"*) echo o/r ;;',
-    '  "api user"*) echo me ;;',
+    '  "api user"*) [ -n "$GH_FAIL_USER" ] && exit 1; echo me ;;',
     '  "issue list"*) echo "[]" ;;',
     '  *) echo "" ;;',
     'esac',
   ].join('\n') + '\n', { mode: 0o755 })
   const env = { ...process.env, PATH: bin + ':' + process.env.PATH, FACTORY_HOME: home }
   delete env.FACTORY_MCP_URL; delete env.FACTORY_RUN_TOKEN
-  const run = (...args) => new Promise(resolve => execFile(process.execPath, [CLI, ...args], { cwd: work, env },
+  const run = (...args) => new Promise(resolve => execFile(process.execPath, [CLI, ...args], { cwd: work, env: { ...env, ...(run.env || {}) } },
     (err, stdout, stderr) => resolve({ code: err ? err.code : 0, out: stdout + stderr })))
   return { dir, home, work, run, engineJson: path.join(home, 'o__r', 'engine.json') }
 }
@@ -105,4 +105,36 @@ test('report needs a run token', async () => {
   const r = await s.run('report', 'done')
   assert.equal(r.code, 1)
   assert.match(r.out, /FACTORY_RUN_TOKEN/)
+})
+
+test('run refuses to start when the bot login is unknown', async () => {
+  const s = sandbox()
+  await s.run('init')
+  s.run.env = { GH_FAIL_USER: '1' }
+  const r = await s.run('run')
+  assert.equal(r.code, 1)
+  assert.match(r.out, /bot login/)
+})
+
+test('stop and status work while factory.yml has a validation error', async () => {
+  const s = sandbox()
+  fs.writeFileSync(path.join(s.work, 'factory.yml'), 'tracker: { repo: o/r, owner: me }\nsteps:\n  a: { run: "true", next: nowhere }\n')
+  const st = await s.run('status')
+  assert.equal(st.code, 1)
+  assert.match(st.out, /not running/)
+  assert.equal((await s.run('stop')).code, 0)
+})
+
+test('a live pid that is not our engine is treated as stale, and never signalled', async () => {
+  const s = sandbox()
+  await s.run('init')
+  fs.mkdirSync(path.dirname(s.engineJson), { recursive: true })
+  // our own pid, with a port nothing listens on: a reused pid, not an engine
+  fs.writeFileSync(s.engineJson, JSON.stringify({ pid: process.pid, port: 9, statusToken: 'x' }))
+  const st = await s.run('stop')
+  assert.equal(st.code, 0)
+  assert.match(st.out, /not running/)
+  assert.equal(fs.existsSync(s.engineJson), false)
+  const status = await s.run('status')
+  assert.match(status.out, /not running/)
 })

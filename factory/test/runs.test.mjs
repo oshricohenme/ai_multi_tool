@@ -32,6 +32,14 @@ test('env is passed through', async () => {
   assert.equal(r.output, 'bar')
 })
 
+test('an undefined env value removes the variable', async () => {
+  const d = tmp()
+  process.env.FACTORY_TEST_SECRET = 'x'
+  const r = await runCommand({ cmd: 'printf %s "${FACTORY_TEST_SECRET:-unset}"', cwd: d, env: { FACTORY_TEST_SECRET: undefined }, timeoutMs: 60000, logFile: path.join(d, 'log') })
+  delete process.env.FACTORY_TEST_SECRET
+  assert.equal(r.output, 'unset')
+})
+
 test('timeout kills the run', async () => {
   const d = tmp()
   let killed = false, fire
@@ -48,6 +56,22 @@ test('timeout kills the run', async () => {
   assert.equal(r.code, null)
   assert.equal(killed, true)
   assert.match(r.output, /working/)
+})
+
+test('a background child holding stdout does not hold the run', async () => {
+  const d = tmp()
+  const r = await runCommand({ cmd: 'sleep 30 & echo hi', cwd: d, timeoutMs: 60000, logFile: path.join(d, 'log'), exitGraceMs: 50 })
+  assert.equal(r.code, 0)
+  assert.equal(r.output, 'hi\n')
+})
+
+test('an abort signal kills the run', async () => {
+  const d = tmp()
+  const ac = new AbortController()
+  const p = runCommand({ cmd: 'sleep 30', cwd: d, timeoutMs: 60000, logFile: path.join(d, 'log'), signal: ac.signal, exitGraceMs: 50 })
+  ac.abort()
+  const r = await p
+  assert.equal(r.code, null)
 })
 
 test('runDir is per repo, issue and step visit', () => {

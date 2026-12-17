@@ -38,6 +38,7 @@ export function startMcp({ port = 0, handlers, statusToken, statusJson = () => (
   }
 
   async function rpc(run, msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.method !== 'string') return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } }
     const { id, method, params = {} } = msg
     if (id === undefined) return null // notification
     const ok = result => ({ jsonrpc: '2.0', id, result })
@@ -58,7 +59,14 @@ export function startMcp({ port = 0, handlers, statusToken, statusJson = () => (
     res.end(body === undefined ? undefined : JSON.stringify(body))
   }
 
-  const server = http.createServer(async (req, res) => {
+  // Nothing an agent sends may take the engine down: every request is answered or dropped, never thrown.
+  const server = http.createServer((req, res) => {
+    req.on('error', () => {})
+    res.on('error', () => {})
+    handle(req, res).catch(() => { try { if (!res.headersSent) send(res, 500, { error: 'internal error' }); else res.end() } catch {} })
+  })
+
+  async function handle(req, res) {
     const token = bearer(req)
     if (req.url === '/status' && req.method === 'GET') {
       if (!statusToken || token !== statusToken) return send(res, 401, { error: 'unauthorized' })
@@ -72,13 +80,15 @@ export function startMcp({ port = 0, handlers, statusToken, statusJson = () => (
     for await (const chunk of req) { body += chunk; if (body.length > MAX_BODY) return send(res, 413, { error: 'too large' }) }
     let msg
     try { msg = JSON.parse(body) } catch { return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }) }
+    const valid = m => m && typeof m === 'object' && !Array.isArray(m) && typeof m.method === 'string'
+    if (Array.isArray(msg) ? !msg.length || !msg.every(valid) : !valid(msg)) return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } })
     if (Array.isArray(msg)) {
       const out = (await Promise.all(msg.map(m => rpc(run, m)))).filter(Boolean)
       return out.length ? send(res, 200, out) : send(res, 202)
     }
     const out = await rpc(run, msg)
     return out ? send(res, 200, out) : send(res, 202)
-  })
+  }
 
   return new Promise((resolve, reject) => {
     server.once('error', reject)

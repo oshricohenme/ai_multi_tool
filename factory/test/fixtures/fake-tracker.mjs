@@ -7,14 +7,17 @@ export function makeFakeTracker(issues = [], { owner = 'me', bot = 'factory-bot'
   const byNum = new Map(issues.map(i => [i.number, { labels: [], body: '', createdAt: '2026-01-01', ...i, comments: [] }]))
   const prs = new Map()
   const failing = new Set()
+  const broken = []   // [method, issue|undefined]: fails until fixed
   const calls = []
   const rec = (m, ...a) => {
     calls.push([m, ...a])
     if (failing.has(m)) { failing.delete(m); throw new TrackerError([m], 'API rate limit exceeded') }
+    if (broken.some(([bm, bn]) => bm === m && (bn === undefined || bn === a[0]))) throw new TrackerError([m], 'API rate limit exceeded')
   }
   const t = {
-    calls, prs,
+    calls, prs, prDefaults: {},
     failNext: m => failing.add(m),
+    breakIssue: (m, n) => broken.push([m, n]),
     issue: n => byNum.get(n),
     addComment(n, author, body, extra = {}) { const c = { id: nextId++, author, body, rocket: false, ...extra }; byNum.get(n).comments.push(c); return c.id },
     stateOf: n => { const c = byNum.get(n).comments.find(c => c.author === bot && c.body.includes('<!-- factory-state')); return c ? decodeState(c.body).state : null },
@@ -42,7 +45,7 @@ export function makeFakeTracker(issues = [], { owner = 'me', bot = 'factory-bot'
     },
     ownerCommands: issue => ownerCommands(issue, owner),
     async setLane(n, lane) { rec('setLane', n, lane) },
-    async openPr(o) { rec('openPr', o); const n = nextPr++; prs.set(n, { state: 'OPEN', mergeable: true, checksGreen: true, ...o }); return n },
+    async openPr(o) { rec('openPr', o); const n = nextPr++; prs.set(n, { state: 'OPEN', mergeable: true, checksGreen: true, ...t.prDefaults, ...o }); return n },
     async prForBranch(branch) { rec('prForBranch', branch); for (const [n, p] of prs) if (p.branch === branch && p.state === 'OPEN') return n; return null },
     async prStatus(pr) { rec('prStatus', pr); const p = prs.get(pr); return { state: p.state, mergeable: p.mergeable, checksGreen: p.checksGreen } },
     async mergePr(pr, method) { rec('mergePr', pr, method); prs.get(pr).state = 'MERGED' },

@@ -61,8 +61,8 @@ export async function resolveStep(step, facts, runCmd, agents = {}) {
 
 export async function nextStep(step, outcome, facts, runCmd) {
   const n = step.next
-  // A plain 'next: x' carries the step's normal outcomes; a failure or conflict must be routed by name or it blocks.
-  if (typeof n === 'string') return ['failed', 'conflict'].includes(outcome) ? null : n
+  // A plain 'next: x' carries the step's normal outcomes; failed, conflict and exhausted must be routed by name or it blocks.
+  if (typeof n === 'string') return ['failed', 'conflict', 'exhausted'].includes(outcome) ? null : n
   if (Array.isArray(n)) {
     const f = { ...facts, outcome }
     for (const r of n) {

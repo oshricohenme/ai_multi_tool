@@ -12,11 +12,18 @@ import { render } from './template.mjs'
 
 const DENIED = ['Agent', 'Task', 'Workflow', 'Bash(git commit:*)', 'Bash(git push:*)', 'Bash(gh:*)', 'Bash(git merge:*)', 'Bash(git rebase:*)']
 
+// Agents get no way onto GitHub: removing the token is not enough, because gh falls back to the owner's stored login
+// and git to the keychain. A dummy token, an empty gh config, no credential helper and no ssh close those.
 export function agentEnv(baseEnv, tokenEnv, mcpUrl, token) {
   const env = { ...baseEnv }
-  for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', tokenEnv]) if (k) delete env[k]
-  env.FACTORY_MCP_URL = mcpUrl
-  env.FACTORY_RUN_TOKEN = token
+  for (const k of ['GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', tokenEnv]) if (k) delete env[k]
+  Object.assign(env, {
+    GH_TOKEN: 'factory-agents-have-no-github-access',
+    GH_CONFIG_DIR: '/nonexistent/factory-agent-gh',
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
+    GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false',
+    FACTORY_MCP_URL: mcpUrl, FACTORY_RUN_TOKEN: token,
+  })
   return env
 }
 
@@ -47,7 +54,8 @@ export function buildRun(profile, { prompt, sessionId = null, mcpUrl, token, mcp
     argv.push('--mcp-config', mcpConfigFile, '--strict-mcp-config', '--setting-sources', 'project')
     if (pluginDir) argv.push('--plugin-dir', pluginDir)
     argv.push('--permission-mode', profile.permission_mode || 'auto', '--disallowedTools', DENIED.join(' '))
-    argv.push(...extra, prompt)
+    // --disallowedTools takes a list, so without '--' the prompt would be read as one more tool name.
+    argv.push(...extra, '--', prompt)
     const cfg = { mcpServers: { factory: { type: 'http', url: mcpUrl, headers: { Authorization: `Bearer ${token}` } } } }
     return { argv, env, files: { [mcpConfigFile]: JSON.stringify(cfg, null, 2) } }
   }

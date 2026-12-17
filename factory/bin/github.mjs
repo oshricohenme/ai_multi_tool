@@ -32,6 +32,8 @@ export function ownerCommands(issue, owner) {
 }
 
 export function makeGithub({ repo, project, owner, bot, tokenEnv, exec = ghExec(tokenEnv) }) {
+  // Only the bot's own state comment is trusted; without its login anyone could plant one.
+  if (!bot) throw new Error('the tracker needs the bot login (tracker.bot, or gh api user for FACTORY_GH_TOKEN)')
   const run = async (args, opts) => {
     const r = await exec(args, opts)
     if (r.code !== 0) throw new TrackerError(args, r.stderr || r.stdout)
@@ -71,7 +73,7 @@ export function makeGithub({ repo, project, owner, bot, tokenEnv, exec = ghExec(
     async readState(n) {
       const issue = await t.getIssue(n)
       // Only the bot's own comment counts, so nobody else can plant a state.
-      const c = issue.comments.find(c => c.body.includes('<!-- factory-state') && (!bot || c.author === bot))
+      const c = issue.comments.find(c => c.body.includes('<!-- factory-state') && c.author === bot)
       if (!c) return { state: null, error: null, commentId: null, issue }
       return { ...decodeState(c.body), commentId: c.id, issue }
     },
@@ -106,8 +108,9 @@ export function makeGithub({ repo, project, owner, bot, tokenEnv, exec = ghExec(
       return Number(url.split('/').pop())
     },
     async prForBranch(branch) {
-      const list = await json(['pr', 'list', '-R', repo, '--head', branch, '--state', 'open', '--json', 'number'])
-      return list?.[0]?.number ?? null
+      // --head matches the branch name only, so a fork can offer a PR with the same name: keep ours.
+      const list = await json(['pr', 'list', '-R', repo, '--head', branch, '--state', 'open', '--json', 'number,isCrossRepository'])
+      return (list || []).find(p => !p.isCrossRepository)?.number ?? null
     },
     async prStatus(pr) {
       const v = await json(['pr', 'view', String(pr), '-R', repo, '--json', 'state,mergeable,statusCheckRollup'])

@@ -2,7 +2,7 @@
 // through factory.yml. Every decision is a lookup in the YAML; models only do the agent steps.
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn, execFile } from 'node:child_process'
+import { spawn, execFile, execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { render } from './template.mjs'
 import { resolveStep, nextStep, enter } from './route.mjs'
@@ -12,25 +12,49 @@ import { runDir } from './runs.mjs'
 import { isInline, kindOf } from './config.mjs'
 
 const TAIL = 4000
+const TRACKER_RETRIES = 5   // a step whose tracker call fails this many ticks in a row blocks with the error
 const tail = s => String(s ?? '').slice(-TAIL)
 const isTrackerError = err => err?.name === 'TrackerError'
 class Stopped extends Error {}
 
-// Start an agent CLI; stdout is kept for parseResult, stdout and stderr go to the run's log file.
-export function spawnProcess(argv, { cwd, env, logFile }) {
+// Start an agent CLI; stdout is kept for parseResult, stdout and stderr go to the run's log file. kill() sends SIGTERM to
+// the run's process group and SIGKILL after killGraceMs; done resolves when the process exits, after at most exitGraceMs
+// more for its output, so a background child holding the pipe can't hold the step.
+export function spawnProcess(argv, { cwd, env, logFile, killGraceMs = 5000, exitGraceMs = 2000 }) {
   const child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true })
-  let stdout = '', closed = false
+  let stdout = '', closed = false, grace = null, hard = null
   const log = logFile ? fs.openSync(logFile, 'a', 0o600) : null
   const write = d => { if (log !== null && !closed) fs.writeSync(log, String(d)) }
-  child.stdout.on('data', d => { stdout += d; write(d) })
+  child.stdout.on('data', d => { if (!closed) stdout += d; write(d) })
   child.stderr.on('data', write)
+  const signal = sig => { try { process.kill(-child.pid, sig) } catch {} try { child.kill(sig) } catch {} }
   const done = new Promise(resolve => {
-    const end = code => { if (closed) return; if (log !== null) fs.closeSync(log); closed = true; resolve({ code, stdout }) }
+    const end = code => {
+      if (closed) return
+      if (log !== null) fs.closeSync(log)
+      closed = true
+      clearTimeout(grace); clearTimeout(hard)
+      signal('SIGKILL')
+      child.stdout.destroy(); child.stderr.destroy()
+      resolve({ code, stdout })
+    }
     child.on('error', e => { write(e.message); end(127) })
+    child.on('exit', code => { grace = setTimeout(() => end(code), exitGraceMs) })
     child.on('close', end)
   })
-  const kill = () => { try { process.kill(-child.pid, 'SIGTERM') } catch {} try { child.kill('SIGTERM') } catch {} }
-  return { done, kill }
+  const kill = () => { signal('SIGTERM'); hard ??= setTimeout(() => signal('SIGKILL'), killGraceMs) }
+  return { done, kill, pid: child.pid }
+}
+
+// A process the engine started before a crash: kill its group, but only if that pid still runs the same program.
+export function killOrphan({ pid, cmd }) {
+  if (!pid || !cmd) return false
+  try {
+    const now = execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
+    if (!now.includes(cmd)) return false
+    process.kill(-pid, 'SIGKILL')
+    return true
+  } catch { return false }
 }
 
 // Files changed in a worktree against the base branch, including untracked ones.
@@ -60,7 +84,10 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
   const isWaiting = s => s.gate === 'waiting'
   const inFlight = () => [...entries.values()].filter(e => { const s = e.state; return s.step !== 'done' && !isWaiting(s) && !s.blocked && !s.paused }).length
   const worktreePath = e => path.resolve(repoDir, config.worktree.root, e.state.branch)
-  const cwdOf = e => fs.existsSync(worktreePath(e)) ? worktreePath(e) : repoDir
+  // The worktree, or the main checkout only for the start step (which creates the worktree). Anything else without its
+  // worktree must not touch the main checkout.
+  const cwdFor = e => fs.existsSync(worktreePath(e)) ? worktreePath(e) : e.state.step === config.start ? repoDir : null
+  const cwdOf = e => cwdFor(e) ?? repoDir
   const promptText = p => isInline(p) ? p : config.prompts[p]
   const lastOutcome = s => s.path.length ? s.path.at(-1).split(':').pop() : null
   const track = p => { pending.add(p); p.finally(() => pending.delete(p)); return p }
@@ -81,7 +108,8 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
   }
 
   // Issue facts for shell commands travel as environment variables, so text from the issue is never parsed by the shell.
-  const runEnv = e => ({ FACTORY_ISSUE: String(e.n), FACTORY_TITLE: e.issue.title, FACTORY_BRANCH: e.state.branch,
+  // ...and without the bot's token: a run step executes code an agent wrote (git push uses your own git credentials).
+  const runEnv = e => ({ [config.tracker.token_env]: undefined, GH_TOKEN: undefined, GITHUB_TOKEN: undefined, FACTORY_ISSUE: String(e.n), FACTORY_TITLE: e.issue.title, FACTORY_BRANCH: e.state.branch,
     FACTORY_BASE: config.worktree.base, FACTORY_WORKTREE: worktreePath(e), FACTORY_PR: e.state.pr ? String(e.state.pr) : '' })
   const condLog = e => path.join(runDir(home, config.tracker.repo, e.n, 'conditions', 0), 'cmd.log')
   const runCmd = e => async cmd => (await runCommand({ cmd, cwd: cwdOf(e), env: runEnv(e), timeoutMs: 60000, logFile: condLog(e) })).code === 0
@@ -106,6 +134,14 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
   async function finish(e, step, outcome, notes = '', output = '') {
     const s = e.state, name = s.step
     s.running = null
+    e.trackerErrors = 0
+    if (s.paused) {
+      // /hold arrived while the step ran: stop here, and run the step again on /resume.
+      s.fresh = true
+      event(e.n, `${name}: on hold`)
+      await save(e)
+      return
+    }
     s.path.push(`${name}:${outcome}`)
     s.outcomes[name] = { outcome, notes: String(notes).slice(0, 2000), at: iso() }
     e.outputs[name] = tail(output)
@@ -151,8 +187,10 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
     e.agentName = profile.name
     e.startedAt = iso()
     event(e.n, `${name}: started ${profile.name}`)
+    if (stopping) throw new Stopped()
     const proc = spawnAgent(argv, { cwd: cwdOf(e), env, logFile: path.join(dir, 'agent.log') })
     e.kill = proc.kill
+    if (proc.pid && s.running) { s.running.pid = proc.pid; s.running.cmd = path.basename(argv[0]); await save(e) }
     const timer = setTimer(() => { event(e.n, `${name}: timed out`); proc.kill() }, config.steps[name].timeoutMs)
     const { stdout } = await proc.done
     clearTimer(timer)
@@ -178,17 +216,43 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
       if (r.exhausted) return finish(e, step, 'exhausted')
     }
     const kind = kindOf(raw)
+    if (raw.gate === 'owner' && s.gate !== 'approved') {
+      s.gate = 'waiting'
+      event(e.n, `${name}: waiting for /pass`)
+      await save(e)
+      return setLane(e)
+    }
+    const executes = kind === 'run' || kind === 'agent' || (kind === 'pr_merge' && raw.pr_merge.approve === 'agent' && s.gate !== 'approved')
+    if (executes && !cwdFor(e)) {
+      s.blocked = `worktree missing: ${worktreePath(e)}`
+      event(e.n, s.blocked)
+      await save(e)
+      await tracker.comment(e.n, `**Factory:** blocked (${s.blocked}). Recreate it or comment \`/redesign\`, then \`/unblock\`.`).catch(() => {})
+      return
+    }
+    const shell = (cmd, logName) => {
+      const ac = new AbortController()
+      e.abort = () => ac.abort()
+      if (stopping || s.paused) ac.abort()   // stop or /hold came before the command started
+      const dir = runDir(home, config.tracker.repo, e.n, name, s.visits[name])
+      return runCommand({ cmd: render(cmd, context(e)).text, cwd: cwdOf(e), env: runEnv(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, logName), signal: ac.signal })
+        .finally(() => { e.abort = null })
+    }
     if (kind === 'run') {
       if (!await begin(e, name, before)) return
-      const dir = runDir(home, config.tracker.repo, e.n, name, s.visits[name])
-      const r = await runCommand({ cmd: render(step.run, context(e)).text, cwd: cwdOf(e), env: runEnv(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, 'run.log') })
+      const r = await shell(step.run, 'run.log')
       if (stopping) throw new Stopped()
       return finish(e, step, r.code === 0 ? 'pass' : 'fail', r.timedOut ? 'timed out' : '', r.output)
     }
     if (kind === 'agent') {
       if (!await begin(e, name, before)) return
       if (!step.until) {
-        const r = await runAgent(e, name, step.agent, step.prompt, step.outcomes || ['done'], step.session === 'continue')
+        let r = await runAgent(e, name, step.agent, step.prompt, step.outcomes || ['done'], step.session === 'continue')
+        if (r.outcome !== 'failed' && step.check && !s.paused) {
+          const chk = await shell(step.check, 'check.log')
+          if (stopping) throw new Stopped()
+          if (chk.code !== 0) r = { outcome: 'failed', notes: `check failed: ${tail(chk.output).slice(-500)}` }
+        }
         return finish(e, step, r.outcome, r.notes)
       }
       for (let round = 1; ; round++) {
@@ -196,8 +260,8 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
         e.until = { ...(e.until || {}), round, max: step.until.max }
         const r = await runAgent(e, name, step.agent, step.prompt, ['done'], round > 1 || step.session === 'continue')
         if (r.outcome !== 'done') return finish(e, step, r.outcome, r.notes)
-        const dir = runDir(home, config.tracker.repo, e.n, name, s.visits[name])
-        const chk = await runCommand({ cmd: render(step.until.check, context(e)).text, cwd: cwdOf(e), env: runEnv(e), timeoutMs: step.timeoutMs, logFile: path.join(dir, `check-${round}.log`) })
+        if (s.paused) return finish(e, step, 'done')
+        const chk = await shell(step.until.check, `check-${round}.log`)
         if (stopping) throw new Stopped()
         e.until = { round, max: step.until.max, output: tail(chk.output) }
         if (chk.code === 0) return finish(e, step, 'met', r.notes, chk.output)
@@ -236,10 +300,15 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
         if (r.outcome !== 'ready') return finish(e, step, r.outcome, r.notes)
         s.gate = 'approved'
         s.running = null
+        await save(e)   // so a held re-check next tick doesn't review again
       }
       const st = await tracker.prStatus(s.pr)
       if (st.state === 'MERGED') return finish(e, step, 'merged')
-      const req = pm.require || ['checks_green', 'mergeable']
+      const req = [].concat(pm.require || ['checks_green', 'mergeable'])
+      if (req.includes('review_ready')) {
+        const last = [...s.path].reverse().find(p => /:(ready|changes)$/.test(p))
+        if (!last?.endsWith(':ready')) return finish(e, step, 'failed', 'the last review did not say ready')
+      }
       if (req.includes('mergeable') && st.mergeable === false) return finish(e, step, 'conflict')
       if ((req.includes('mergeable') && st.mergeable === null) || (req.includes('checks_green') && !st.checksGreen)) {
         e.held = true  // look again next tick
@@ -253,7 +322,7 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
   }
 
   function advance(e) {
-    if (paused || stopping || e.live || e.held || e.refreshing || e.unreadable) return
+    if (paused || stopping || e.live || e.held || e.refreshing || e.unreadable || e.cmdsPending) return
     const s = e.state
     if (s.step === 'done' || s.blocked || s.paused || isWaiting(s)) return
     const raw = config.steps[s.step]
@@ -264,7 +333,14 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
     track(runStep(e)
       .catch(err => {
         if (err instanceof Stopped) return
-        if (isTrackerError(err)) { e.held = true; event(e.n, `${s.step}: tracker error, will retry: ${err.message}`) }
+        if (isTrackerError(err)) {
+          e.trackerErrors = (e.trackerErrors || 0) + 1
+          if (e.trackerErrors < TRACKER_RETRIES) { e.held = true; event(e.n, `${s.step}: tracker error, will retry: ${err.message}`); return }
+          s.running = null
+          s.blocked = `tracker error at ${s.step}`
+          event(e.n, `blocked: ${s.blocked}: ${err.message}`)
+          return save(e).then(() => tracker.comment(e.n, `**Factory:** blocked (${s.blocked}) after ${TRACKER_RETRIES} tries: ${err.message}\nFix the cause, then comment \`/unblock\`.`)).catch(() => {})
+        }
         else { event(e.n, `${s.step}: engine error: ${err.message}`); s.running = null; s.blocked = `engine error at ${s.step}`; return save(e) }
       })
       .finally(() => { e.live = null; e.agentName = null; e.startedAt = null; if (!stopping) advanceAll() }))
@@ -272,15 +348,19 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
   function advanceAll() { for (const e of entries.values()) advance(e) }
 
   async function applyCommands(e, issue) {
-    const cmds = tracker.ownerCommands(issue)
-    if (!cmds.length || e.state.step === 'done') return
+    const all = tracker.ownerCommands(issue)
+    e.cmdsPending = false
+    if (!all.length || e.state.step === 'done') return
     const s = e.state
+    // Ids of commands already acted on are kept in the state, so a reaction that fails can't make one run twice.
+    const handled = new Set(s.handled || [])
+    const cmds = all.filter(c => !handled.has(c.commentId))
     for (const c of cmds) {
       const raw = config.steps[s.step] || {}
       const kind = kindOf(raw)
       if (c.name === '/hold') s.paused = true
       else if (c.name === '/resume') s.paused = false
-      else if (c.name === '/pass' && kind === 'pr_merge' && isWaiting(s)) s.gate = 'approved'
+      else if (c.name === '/pass' && isWaiting(s) && (kind === 'pr_merge' || raw.gate === 'owner')) s.gate = 'approved'
       else if (c.name === '/unblock' && s.blocked) { s.blocked = null; s.fresh = true }
       else if (kind === 'wait' && isWaiting(s) && [].concat(raw.wait?.command || ['/answer', '/unblock']).includes(c.name)) {
         s.answer = c.text
@@ -299,8 +379,27 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
       }
       event(e.n, `owner: ${c.name}${c.text ? ' ' + c.text : ''}`)
     }
-    if (!await save(e)) return
-    for (const c of cmds) await tracker.react(c.commentId, 'rocket')
+    if (cmds.length) {
+      s.handled = [...handled, ...cmds.map(c => c.commentId)].slice(-50)
+      if (!await save(e)) return
+    }
+    for (const c of all) await tracker.react(c.commentId, 'rocket')
+  }
+
+  // An issue with a step running: read its commands now. /hold stops the run at once; the rest wait until the step ends,
+  // and no next step starts before they are applied.
+  async function liveRead(e) {
+    const issue = await tracker.getIssue(e.n)
+    const handled = new Set(e.state.handled || [])
+    const cmds = tracker.ownerCommands(issue).filter(c => !handled.has(c.commentId))
+    if (!cmds.length) return
+    e.cmdsPending = true
+    if (cmds.some(c => c.name === '/hold') && !e.state.paused) {
+      e.state.paused = true
+      event(e.n, 'owner: /hold, stopping the running step')
+      e.kill?.()
+      e.abort?.()
+    }
   }
 
   function unreadable(n) {
@@ -338,6 +437,7 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
     entries.set(i.number, e)
     if (e.state.step === 'done') return
     if (e.state.running) {
+      if (killOrphan(e.state.running)) event(i.number, `stopped the agent left running before the restart (pid ${e.state.running.pid})`)
       event(i.number, `re-entering ${e.state.running.step} after a restart`)
       e.state.running = null
       e.state.fresh = true
@@ -358,14 +458,26 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
       try {
         for (const e of entries.values()) e.held = false
         const found = ordered(await tracker.findIssues(config.tracker.pick))
-        for (const e of [...entries.values()]) if (!e.live && e.state.step !== 'done') await refresh(e)
+        // One issue that can't be read must not hold up the others.
+        const each = async (n, fn) => {
+          try { await fn() } catch (err) {
+            if (!isTrackerError(err)) throw err
+            event(n, `tracker: ${err.message}`)
+          }
+        }
+        for (const e of [...entries.values()]) {
+          if (e.state.step === 'done') continue
+          await each(e.n, () => e.live ? liveRead(e) : refresh(e))
+        }
         for (const i of found) {
           if (entries.has(i.number) || noState.has(i.number)) continue
-          const r = await tracker.readState(i.number)
-          if (r.error) { await unreadable(i.number); continue }
-          notedUnreadable.delete(i.number)
-          if (r.state) await adopt(i, r)
-          else noState.add(i.number)
+          await each(i.number, async () => {
+            const r = await tracker.readState(i.number)
+            if (r.error) return unreadable(i.number)
+            notedUnreadable.delete(i.number)
+            if (r.state) await adopt(i, r)
+            else noState.add(i.number)
+          })
         }
         const open = new Set(found.map(i => i.number))
         for (const n of noState) if (!open.has(n)) noState.delete(n)
@@ -421,7 +533,7 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
     },
     async stop() {
       stopping = true
-      for (const e of entries.values()) e.kill?.()
+      for (const e of entries.values()) { e.kill?.(); e.abort?.() }
       await Promise.allSettled([...pending])
       if (mcp) await mcp.close()
     },

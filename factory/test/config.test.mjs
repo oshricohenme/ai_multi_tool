@@ -68,6 +68,54 @@ test('prompt files are read relative to the YAML', () => {
   assert.ok(errorsOf(r => { r.prompts.review = { file: 'nope.md' } }).includes("prompts.review: file 'nope.md' not found"))
 })
 
+test('unknown step keys are rejected', () => {
+  assert.ok(errorsOf(r => { r.steps.fix.colour = 'red' }).includes("steps.fix: unknown key 'colour'"))
+  assert.ok(errorsOf(r => { r.steps.code.choose[0].colour = 'red' }).includes("steps.code: unknown key 'colour' in choose"))
+})
+
+test('pr_merge settings are checked, and approve defaults to human', () => {
+  assert.ok(errorsOf(r => { r.steps.merge.pr_merge.approve = 'humans' }).includes("steps.merge: approve must be human, auto or agent"))
+  assert.ok(errorsOf(r => { r.steps.merge.pr_merge.require = ['checks_green', 'vibes'] }).includes("steps.merge: unknown require 'vibes'"))
+  assert.ok(errorsOf(r => { r.steps.merge.pr_merge.method = 'yolo' }).includes("steps.merge: method must be squash, merge or rebase"))
+  const raw = starter(); delete raw.steps.merge.pr_merge.approve
+  assert.equal(validateConfig(raw, dir).config.steps.merge.pr_merge.approve, 'human')
+})
+
+test('approve: agent needs a reviewer and its prompt', () => {
+  const errs = errorsOf(r => { r.steps.merge.pr_merge.approve = 'agent'; r.steps.merge.next.changes = 'fix'; delete r.agents.reviewer })
+  assert.ok(errs.includes("steps.merge: reviewer 'reviewer' is not declared"))
+  assert.ok(errs.includes("steps.merge: prompt 'merge_review' is not declared under prompts"))
+})
+
+test('gate must be owner', () => {
+  assert.deepEqual(errorsOf(r => { r.steps.self_qa.gate = 'owner' }), [])
+  assert.ok(errorsOf(r => { r.steps.self_qa.gate = 'anyone' }).includes("steps.self_qa: gate must be owner"))
+})
+
+test('max_visits needs a next map that routes exhausted', () => {
+  assert.ok(errorsOf(r => { r.steps.code.max_visits = 2 }).includes("steps.code: max_visits needs a next map with exhausted"))
+  assert.ok(errorsOf(r => { r.steps.review.max_visits = 0 }).includes('steps.review: max_visits must be a whole number above 0'))
+})
+
+test('a loop with no max_visits, wait or gate is rejected', () => {
+  const raw = { tracker: { repo: 'o/r', owner: 'me' }, agents: { c: { cli: 'claude' } }, prompts: { bootstrap: 'x y', p: 'do it' },
+    steps: { a: { agent: 'c', prompt: 'p', next: 'b' }, b: { run: 'true', next: { pass: 'done', fail: 'a' } } } }
+  assert.ok(validateConfig(raw, dir).errors.includes('steps: a -> b loops with no max_visits, wait or gate'))
+  raw.steps.b.max_visits = 3; raw.steps.b.next.exhausted = 'done'
+  assert.deepEqual(validateConfig(raw, dir).errors, [])
+})
+
+test('a loop that skips the bounded step is still rejected', () => {
+  const errs = errorsOf(r => { delete r.steps.fix.max_visits; r.steps.fix.next = 'commit'; r.steps.commit = { run: 'git commit', next: { pass: 'self_qa', fail: 'fix' } }; r.steps.code.next = 'commit' })
+  assert.ok(errs.includes('steps: fix -> commit loops with no max_visits, wait or gate'), errs.join('; '))
+})
+
+test('issue text may not reach the shell', () => {
+  assert.ok(errorsOf(r => { r.steps.self_qa.run = 'git commit -m "{{issue.title}}"' }).includes('steps.self_qa: run uses {{issue.title}}; use $FACTORY_TITLE or leave issue text out of shell commands'))
+  assert.ok(errorsOf(r => { r.steps.fix.until = { check: 'grep {{command.text}} x', max: 2 }; r.steps.fix.next = { met: 'self_qa', exhausted: 'finisher' } }).some(e => /until.check uses \{\{command.text\}\}/.test(e)))
+  assert.deepEqual(errorsOf(r => { r.steps.self_qa.run = 'npm test -- {{issue.number}}' }), [])
+})
+
 test('defaults', () => {
   const { config } = validateConfig(starter(), dir)
   assert.equal(config.poll, 60000)
@@ -87,7 +135,7 @@ test('durations', () => {
 
 test('stepGraph', () => {
   const raw = { tracker: { repo: 'o/r', owner: 'me' }, agents: { c: { cli: 'claude' } }, prompts: { bootstrap: 'x y', p: 'do it' },
-    steps: { a: { agent: 'c', prompt: 'p', next: 'b' }, b: { run: 'true', next: { pass: 'done', fail: 'a' } } } }
+    steps: { a: { agent: 'c', prompt: 'p', next: 'b' }, b: { run: 'true', next: { pass: 'done', fail: 'a' }, gate: 'owner' } } }
   const { config, errors } = validateConfig(raw, dir)
   assert.deepEqual(errors, [])
   assert.equal(stepGraph(config), 'a -> done: b\nb -> pass: done, fail: a')

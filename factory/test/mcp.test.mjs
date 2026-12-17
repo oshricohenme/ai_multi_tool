@@ -86,6 +86,33 @@ test('revoked token is 401', async t => {
   assert.equal((await rpc(token, 'tools/list', {})).status, 401)
 })
 
+test('bad requests get errors and the server stays up', async t => {
+  const { mcp, rpc } = await setup(); t.after(() => mcp.close())
+  const token = mcp.issueToken({ runId: 'r1', issue: 5, step: 'code', outcomes: ['done'], reported: false })
+  const post = body => fetch(mcp.url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token }, body })
+  assert.equal((await post('null')).status, 400)
+  assert.equal((await post('[null]')).status, 400)
+  assert.equal((await post('"x"')).status, 400)
+  // a client that goes away in the middle of its body
+  const net = await import('node:net')
+  await new Promise(resolve => {
+    const sock = net.connect(mcp.port, '127.0.0.1', () => {
+      sock.write(`POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"jsonrpc"`)
+      setTimeout(() => { sock.destroy(); resolve() }, 20)
+    })
+  })
+  const list = await (await rpc(token, 'tools/list', {})).json()
+  assert.equal(list.result.tools.length, 3)
+})
+
+test('a status snapshot that throws is a 500, not a crash', async t => {
+  const mcp = await startMcp({ handlers: {}, statusToken: 'st', statusJson: () => { throw new Error('boom') } })
+  t.after(() => mcp.close())
+  const base = mcp.url.replace(/\/mcp$/, '')
+  assert.equal((await fetch(base + '/status', { headers: { authorization: 'Bearer st' } })).status, 500)
+  assert.equal((await fetch(base + '/status', { headers: { authorization: 'Bearer st' } })).status, 500)
+})
+
 test('GET /status needs the status token', async t => {
   const { mcp } = await setup(); t.after(() => mcp.close())
   const base = mcp.url.replace(/\/mcp$/, '')

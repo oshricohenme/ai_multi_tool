@@ -19,7 +19,7 @@ test('claude argv', () => {
   assert.ok(has(argv, '--setting-sources', 'project'))
   const denied = argv[argv.indexOf('--disallowedTools') + 1]
   for (const t of ['Agent', 'Workflow', 'Bash(git commit:*)', 'Bash(git push:*)', 'Bash(gh:*)']) assert.ok(denied.includes(t), t)
-  assert.equal(argv.at(-1), base.prompt)
+  assert.deepEqual(argv.slice(-2), ['--', base.prompt])
   const cfg = JSON.parse(files['/runs/x/mcp.json'])
   assert.deepEqual(cfg.mcpServers.factory, { type: 'http', url: base.mcpUrl, headers: { Authorization: 'Bearer tok' } })
 })
@@ -53,9 +53,15 @@ test('profile args are appended before the prompt', () => {
   assert.equal(argv.at(-1), base.prompt)
 })
 
-test('no GitHub token leaks', () => {
+test('no GitHub access for agents', () => {
   const { env } = buildRun({ cli: 'claude' }, { ...base, baseEnv: { PATH: '/bin', GH_TOKEN: 'a', GITHUB_TOKEN: 'b', FACTORY_BOT_TOKEN: 'c' } })
-  for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'FACTORY_BOT_TOKEN']) assert.equal(k in env, false, k)
+  for (const k of ['GITHUB_TOKEN', 'FACTORY_BOT_TOKEN']) assert.equal(k in env, false, k)
+  assert.equal(env.GH_TOKEN, 'factory-agents-have-no-github-access')
+  assert.match(env.GH_CONFIG_DIR, /factory/)
+  assert.equal(env.GIT_CONFIG_KEY_0, 'credential.helper')
+  assert.equal(env.GIT_CONFIG_VALUE_0, '')
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0')
+  assert.equal(env.GIT_SSH_COMMAND, 'false')
   assert.equal(env.FACTORY_RUN_TOKEN, 'tok')
   assert.equal(env.FACTORY_MCP_URL, base.mcpUrl)
   assert.equal(env.PATH, '/bin')

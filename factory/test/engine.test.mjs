@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { validateConfig } from '../bin/config.mjs'
-import { createEngine } from '../bin/engine.mjs'
+import { createEngine, spawnProcess } from '../bin/engine.mjs'
+import { spawn } from 'node:child_process'
 import { startMcp } from '../bin/mcp.mjs'
 import { newState, encodeState } from '../bin/state.mjs'
 import { makeFakeTracker } from './fixtures/fake-tracker.mjs'
@@ -16,9 +17,10 @@ const agent = (outcome, tag = '') => ({ command: [process.execPath, FAKE, outcom
 function config(steps, { agents = {}, start, seats, commands } = {}) {
   const raw = {
     tracker: { repo: 'o/r', owner: 'me', pick: 'label:approved' },
+    worktree: { root: 'wt' },
     seats, commands, start,
     agents: { designer: agent('designed'), coder: agent('done'), reviewer: agent('ready'), ...agents },
-    prompts: { bootstrap: 'Use the factory-step skill.', p: 'Work on #{{issue.number}}.' },
+    prompts: { bootstrap: 'Use the factory-step skill.', p: 'Work on #{{issue.number}}.', merge_review: 'Check the merge.' },
     steps,
   }
   const { config, errors } = validateConfig(raw, import.meta.dirname)
@@ -39,8 +41,25 @@ function shell(cmds = {}) {
   return run
 }
 
-async function setup(cfg, issues, { runCommand = shell(), seed } = {}) {
+// A shell whose 'slow' command waits until release(); it also honours the abort signal.
+function blockingShell() {
+  let release
+  const gate = new Promise(r => { release = r })
+  const run = async opts => {
+    run.calls.push(opts)
+    if (opts.cmd !== 'slow') return { code: 0, output: '', timedOut: false }
+    if (opts.signal?.aborted) { run.aborted = true; return { code: null, output: '', timedOut: false } }
+    return Promise.race([gate.then(() => ({ code: 0, output: '', timedOut: false })),
+      new Promise(r => opts.signal?.addEventListener('abort', () => { run.aborted = true; r({ code: null, output: '', timedOut: false }) }))])
+  }
+  run.calls = []
+  run.release = () => release()
+  return run
+}
+
+async function setup(cfg, issues, { runCommand = shell(), seed, worktrees = true } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-engine-'))
+  if (worktrees) for (const i of issues) fs.mkdirSync(path.join(home, 'wt', 'issue-' + i.number), { recursive: true })
   const tracker = makeFakeTracker(issues)
   if (seed) await seed(tracker)
   const log = path.join(home, 'agents.log')
@@ -64,8 +83,8 @@ const lifecycle = {
   design: { agent: 'designer', prompt: 'p', outcomes: ['designed'], next: { designed: 'code' } },
   code: { agent: 'coder', prompt: 'p', next: 'open_pr' },
   open_pr: { pr_open: { title: '{{issue.title}}' }, next: { opened: 'self_qa' } },
-  self_qa: { run: 'npm test', next: { pass: 'review', fail: 'code' } },
-  review: { agent: 'reviewer', prompt: 'p', outcomes: ['ready', 'changes'], next: { ready: 'merge', changes: 'code' } },
+  self_qa: { run: 'npm test', max_visits: 3, next: { pass: 'review', fail: 'code', exhausted: 'done' } },
+  review: { agent: 'reviewer', prompt: 'p', outcomes: ['ready', 'changes'], max_visits: 3, next: { ready: 'merge', changes: 'code', exhausted: 'done' } },
   merge: { pr_merge: { approve: 'auto', method: 'squash' }, next: { merged: 'done' } },
 }
 
@@ -92,6 +111,18 @@ test('run steps get issue facts as environment variables, not in the command tex
   assert.equal(r.env.FACTORY_TITLE, 'x"; rm -rf ~; echo "')
   assert.equal(r.env.FACTORY_BASE, 'main')
   assert.ok('FACTORY_WORKTREE' in r.env && 'FACTORY_PR' in r.env)
+})
+
+test('run steps do not get the bot token', async t => {
+  const seen = []
+  const run = async ({ cmd, env }) => { seen.push(env); return { code: 0, output: '', timedOut: false } }
+  process.env.FACTORY_GH_TOKEN = 'secret'
+  t.after(() => { delete process.env.FACTORY_GH_TOKEN })
+  const steps = { test: { run: 'npm test', next: { pass: 'done', fail: 'done' } } }
+  const { engine, tracker } = await setup(config(steps), [{ number: 8, title: 't' }], { runCommand: run })
+  t.after(() => engine.stop())
+  await drive(engine, () => tracker.stateOf(8)?.step === 'done')
+  for (const k of ['FACTORY_GH_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']) assert.ok(k in seen[0] && seen[0][k] === undefined, k)
 })
 
 test('fix loop is bounded by max_visits', async t => {
@@ -224,4 +255,141 @@ test('/fix sends the issue to the command step with its text', async t => {
   await drive(engine, () => tracker.stateOf(1)?.path.includes('fix:done'))
   assert.equal(tracker.stateOf(1).step, 'merge')
   assert.equal(tracker.stateOf(1).command.text, 'the label colour')
+})
+
+test('/hold while a step runs stops the issue before its next step, and /resume carries on', async t => {
+  const steps = { a: { run: 'slow', next: { pass: 'b', fail: 'b' } }, b: { run: 'quick', next: { pass: 'done', fail: 'done' } } }
+  const run = blockingShell()
+  const { engine, tracker } = await setup(config(steps), [{ number: 1, title: 't' }], { runCommand: run })
+  t.after(() => engine.stop())
+  await engine.tick()
+  const hold = tracker.addComment(1, 'me', '/hold')
+  await engine.tick()
+  run.release()
+  await engine.idle()
+  assert.equal(tracker.stateOf(1).step, 'a')
+  assert.equal(tracker.stateOf(1).paused, true)
+  assert.ok(!run.calls.some(c => c.cmd === 'quick'))
+  await engine.tick(); await engine.idle()
+  assert.ok(tracker.issue(1).comments.find(c => c.id === hold).rocket)
+  tracker.addComment(1, 'me', '/resume')
+  await drive(engine, () => tracker.stateOf(1)?.step === 'done')
+})
+
+test('approve: agent reviews once, then waits for checks without reviewing again', async t => {
+  const steps = { open_pr: { pr_open: {}, next: { opened: 'merge' } }, merge: { pr_merge: { approve: 'agent', reviewer: 'reviewer' }, next: { merged: 'done', changes: 'done' } } }
+  const { engine, tracker, agentRuns } = await setup(config(steps), [{ number: 1, title: 't' }])
+  t.after(() => engine.stop())
+  tracker.prDefaults.checksGreen = false
+  for (let i = 0; i < 4; i++) { await engine.tick(); await engine.idle() }
+  tracker.prs.get(100).checksGreen = true
+  await drive(engine, () => tracker.stateOf(1)?.step === 'done')
+  assert.equal(agentRuns().filter(r => r.step === 'merge').length, 1)
+})
+
+test('gate: owner waits for /pass before the step runs', async t => {
+  const steps = { deploy: { gate: 'owner', run: 'deploy', next: { pass: 'done', fail: 'done' } } }
+  const run = shell()
+  const { engine, tracker } = await setup(config(steps), [{ number: 1, title: 't' }], { runCommand: run })
+  t.after(() => engine.stop())
+  await engine.tick(); await engine.idle()
+  await engine.tick(); await engine.idle()
+  assert.equal(tracker.stateOf(1).gate, 'waiting')
+  assert.ok(!run.ran.includes('deploy'))
+  tracker.addComment(1, 'me', '/pass')
+  await drive(engine, () => tracker.stateOf(1)?.step === 'done')
+  assert.ok(run.ran.includes('deploy'))
+})
+
+test('check on an agent step: a failing check makes the outcome failed', async t => {
+  const steps = { code: { agent: 'coder', prompt: 'p', check: 'verify', next: 'done' } }
+  const { engine, tracker } = await setup(config(steps), [{ number: 1, title: 't' }], { runCommand: shell({ verify: 1 }) })
+  t.after(() => engine.stop())
+  await drive(engine, () => !!tracker.stateOf(1)?.blocked)
+  assert.deepEqual(tracker.stateOf(1).path, ['code:failed'])
+})
+
+test('a restart kills the agent the crashed engine left behind', async t => {
+  const orphan = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' })
+  const gone = new Promise(r => orphan.on('exit', r))
+  const steps = { code: { agent: 'coder', prompt: 'p', next: 'done' } }
+  const seed = async tr => {
+    tr.addComment(1, 'factory-bot', encodeState({ ...newState(1, 'code', 'issue-1'), visits: { code: 1 }, running: { step: 'code', runId: 'old', startedAt: 'x', pid: orphan.pid, cmd: 'sleep' } }))
+  }
+  const { engine, tracker } = await setup(config(steps), [{ number: 1, title: 't' }], { seed })
+  t.after(() => engine.stop())
+  await drive(engine, () => tracker.stateOf(1)?.step === 'done')
+  await gone
+})
+
+test('one issue that cannot be read does not stop the others', async t => {
+  const steps = { merge: { pr_merge: { approve: 'human' }, next: { merged: 'done' } } }
+  const seed = async tr => {
+    for (const n of [1, 2]) tr.addComment(n, 'factory-bot', encodeState({ ...newState(n, 'merge', 'issue-' + n), pr: 100 + n, gate: 'waiting', visits: { merge: 1 } }))
+  }
+  const { engine, tracker } = await setup(config(steps), [{ number: 1, title: 'a' }, { number: 2, title: 'b' }], { seed })
+  t.after(() => engine.stop())
+  for (const n of [1, 2]) tracker.prs.set(100 + n, { state: 'OPEN', mergeable: true, checksGreen: true, branch: 'issue-' + n })
+  await engine.tick(); await engine.idle()
+  tracker.breakIssue('readState', 1)
+  tracker.addComment(2, 'me', '/pass')
+  await drive(engine, () => tracker.stateOf(2)?.step === 'done')
+})
+
+test('a step whose tracker call keeps failing is blocked with the error', async t => {
+  const steps = { open_pr: { pr_open: {}, next: { opened: 'done' } } }
+  const { engine, tracker } = await setup(config(steps), [{ number: 1, title: 't' }])
+  t.after(() => engine.stop())
+  tracker.breakIssue('openPr')
+  await drive(engine, () => !!tracker.stateOf(1)?.blocked, 12)
+  assert.match(tracker.stateOf(1).blocked, /tracker error at open_pr/)
+  assert.ok(tracker.botComments(1).some(b => /rate limit/.test(b)))
+})
+
+test('a failed reaction does not apply the command twice', async t => {
+  const steps = {
+    merge: { pr_merge: { approve: 'human' }, next: { merged: 'done' } },
+    fix: { agent: 'coder', prompt: 'p', next: 'merge' },
+  }
+  const seed = async tr => { tr.addComment(1, 'factory-bot', encodeState({ ...newState(1, 'merge', 'issue-1'), pr: 100, gate: 'waiting', visits: { merge: 1 } })) }
+  const { engine, tracker, agentRuns } = await setup(config(steps, { commands: { '/fix': { goto: 'fix' } } }), [{ number: 1, title: 't' }], { seed })
+  t.after(() => engine.stop())
+  tracker.prs.set(100, { state: 'OPEN', mergeable: true, checksGreen: true, branch: 'issue-1' })
+  const c = tracker.addComment(1, 'me', '/fix it')
+  tracker.failNext('react')
+  for (let i = 0; i < 4; i++) { await engine.tick(); await engine.idle() }
+  assert.equal(agentRuns().filter(r => r.step === 'fix').length, 1)
+  assert.ok(tracker.issue(1).comments.find(x => x.id === c).rocket)
+})
+
+test('a missing worktree blocks the step instead of using the main checkout', async t => {
+  const steps = { setup: { run: 'make-worktree', next: { pass: 'code', fail: 'done' } }, code: { agent: 'coder', prompt: 'p', next: 'done' } }
+  const { engine, tracker, agentRuns } = await setup(config(steps), [{ number: 1, title: 't' }], { worktrees: false })
+  t.after(() => engine.stop())
+  await drive(engine, () => !!tracker.stateOf(1)?.blocked)
+  assert.match(tracker.stateOf(1).blocked, /worktree missing/)
+  assert.equal(agentRuns().length, 0)
+})
+
+test('stop kills running shell steps', async () => {
+  const steps = { a: { run: 'slow', next: { pass: 'done', fail: 'done' } } }
+  const run = blockingShell()
+  const { engine } = await setup(config(steps), [{ number: 1, title: 't' }], { runCommand: run })
+  await engine.tick()
+  await engine.stop()
+  assert.equal(run.aborted, true)
+})
+
+test('spawnProcess escalates to SIGKILL when SIGTERM is ignored', async () => {
+  const p = spawnProcess([process.execPath, '-e', 'process.on("SIGTERM", () => {}); console.log("up"); setInterval(() => {}, 1000)'], { cwd: os.tmpdir(), env: process.env, killGraceMs: 50, exitGraceMs: 50 })
+  await new Promise(r => setTimeout(r, 300))
+  p.kill()
+  const r = await p.done
+  assert.notEqual(r.code, 0)
+})
+
+test('spawnProcess does not wait on a background child holding stdout', async () => {
+  const p = spawnProcess(['sh', '-c', 'sleep 30 & echo hi'], { cwd: os.tmpdir(), env: process.env, exitGraceMs: 50 })
+  const r = await p.done
+  assert.equal(r.stdout, 'hi\n')
 })

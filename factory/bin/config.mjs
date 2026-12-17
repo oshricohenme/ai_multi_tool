@@ -9,7 +9,13 @@ export class ConfigError extends Error {
 
 const CONDITIONS = ['labels', 'labels_all', 'title', 'body', 'files', 'outcome', 'visit', 'output', 'cmd']
 const KINDS = ['agent', 'run', 'wait', 'pr_open', 'pr_merge']
-const OPTIONAL = ['failed', 'conflict'] // unmapped: the engine blocks the issue for the owner
+const STEP_KEYS = ['agent', 'prompt', 'outcomes', 'next', 'max_visits', 'timeout', 'choose', 'until', 'session', 'model', 'effort',
+  'run', 'wait', 'pr_open', 'pr_merge', 'gate', 'check', 'description']
+const BRANCH_KEYS = ['when', 'agent', 'prompt', 'model', 'effort', 'session', 'else']
+const REQUIRE = ['checks_green', 'mergeable', 'review_ready']
+// Template paths that carry text from the issue or its comments: never let the shell parse them.
+const UNTRUSTED = /\{\{\s*(issue\.title|issue\.body|command\.\w+|answer|steps\.\w+\.(?:notes|output)|until\.output)\b/
+const posInt = v => Number.isInteger(v) && v > 0
 
 // '20m', '60s', '1h', '500ms'; a bare number is seconds.
 export function parseDuration(v, fallback) {
@@ -91,9 +97,16 @@ export function validateConfig(raw, baseDir) {
   }
   const isTarget = t => t === 'done' || !!c.steps[t]
 
+  const shellField = (s, field, text) => {
+    const m = typeof text === 'string' && UNTRUSTED.exec(text)
+    if (m) errors.push(`steps.${s}: ${field} uses {{${m[1]}}}; use $FACTORY_TITLE or leave issue text out of shell commands`)
+  }
+
   let anyAgent = false
   for (const s of names) {
     const step = c.steps[s]
+    for (const k of Object.keys(step || {})) if (!STEP_KEYS.includes(k)) errors.push(`steps.${s}: unknown key '${k}'`)
+    for (const b of step?.choose || []) for (const k of Object.keys(b)) if (!BRANCH_KEYS.includes(k)) errors.push(`steps.${s}: unknown key '${k}' in choose`)
     const kind = kindOf(step)
     if (!kind) { errors.push(`steps.${s}: no step kind (agent, run, wait, pr_open, pr_merge)`); continue }
     if (kind === 'agent') anyAgent = true
@@ -111,6 +124,27 @@ export function validateConfig(raw, baseDir) {
       }
     }
     if (step.until && !step.until.max) errors.push(`steps.${s}: until has no max`)
+    else if (step.until && !posInt(step.until.max)) errors.push(`steps.${s}: until.max must be a whole number above 0`)
+    if (step.max_visits !== undefined && !posInt(step.max_visits)) errors.push(`steps.${s}: max_visits must be a whole number above 0`)
+    if (step.max_visits !== undefined && typeof step.next === 'string') errors.push(`steps.${s}: max_visits needs a next map with exhausted`)
+    if (step.gate !== undefined && step.gate !== 'owner') errors.push(`steps.${s}: gate must be owner`)
+    shellField(s, 'run', step.run)
+    shellField(s, 'until.check', step.until?.check)
+    shellField(s, 'check', step.check)
+    for (const r of [...(step.choose || []), ...(Array.isArray(step.next) ? step.next : [])]) shellField(s, 'when.cmd', r.when?.cmd)
+    if (kind === 'pr_merge') {
+      const pm = step.pr_merge = { approve: 'human', method: 'squash', require: ['checks_green', 'mergeable'], ...(step.pr_merge || {}) }
+      if (!['human', 'auto', 'agent'].includes(pm.approve)) errors.push(`steps.${s}: approve must be human, auto or agent`)
+      if (!['squash', 'merge', 'rebase'].includes(pm.method)) errors.push(`steps.${s}: method must be squash, merge or rebase`)
+      for (const r of [].concat(pm.require)) if (!REQUIRE.includes(r)) errors.push(`steps.${s}: unknown require '${r}'`)
+      if (pm.approve === 'agent') {
+        pm.reviewer ??= 'reviewer'
+        pm.prompt ??= 'merge_review'
+        if (typeof pm.reviewer === 'string' && !c.agents[pm.reviewer]) errors.push(`steps.${s}: reviewer '${pm.reviewer}' is not declared`)
+        checkPrompt(s, pm.prompt)
+        anyAgent = true
+      }
+    }
     if (step.until && !step.until.check) errors.push(`steps.${s}: until has no check`)
     if (kind === 'agent' && step.prompt === undefined && !step.choose) errors.push(`steps.${s}: agent step has no prompt`)
 
@@ -134,6 +168,30 @@ export function validateConfig(raw, baseDir) {
       }
     }
   }
+  // Every loop must pass a step that ends it: a max_visits, a wait, or a gate the owner opens. So with those steps
+  // taken out, what is left may not loop at all.
+  const bounded = s => { const st = c.steps[s]; return !!st.max_visits || kindOf(st) === 'wait' || st.gate === 'owner' || (kindOf(st) === 'pr_merge' && st.pr_merge?.approve === 'human') }
+  const edges = s => {
+    const n = c.steps[s]?.next
+    const t = typeof n === 'string' ? [n] : Array.isArray(n) ? n.map(r => r.else ?? r.go) : Object.values(n || {})
+    return t.filter(x => c.steps[x] && !bounded(x))
+  }
+  let idx = 0; const index = {}, low = {}, stack = [], on = new Set()
+  const visit = v => {
+    index[v] = low[v] = idx++; stack.push(v); on.add(v)
+    for (const w of edges(v)) {
+      if (index[w] === undefined) { visit(w); low[v] = Math.min(low[v], low[w]) }
+      else if (on.has(w)) low[v] = Math.min(low[v], index[w])
+    }
+    if (low[v] === index[v]) {
+      const scc = []; let w
+      do { w = stack.pop(); on.delete(w); scc.push(w) } while (w !== v)
+      const loops = scc.length > 1 || edges(v).includes(v)
+      if (loops) errors.push(`steps: ${scc.sort((a, b) => names.indexOf(a) - names.indexOf(b)).join(' -> ')} loops with no max_visits, wait or gate`)
+    }
+  }
+  for (const s of names) if (index[s] === undefined && c.steps[s] && !bounded(s)) visit(s)
+
   if (anyAgent && !('bootstrap' in prompts) && !(raw?.prompts && 'bootstrap' in raw.prompts)) errors.push('prompts: bootstrap is not declared')
   for (const [name, cmd] of Object.entries(c.commands)) {
     if (!name.startsWith('/')) errors.push(`commands.${name}: must start with /`)

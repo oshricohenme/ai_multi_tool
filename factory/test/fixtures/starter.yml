@@ -26,7 +26,7 @@ steps:
     next: open_pr
   open_pr: { pr_open: { title: "{{issue.title}} (#{{issue.number}})" }, next: { opened: self_qa } }
   self_qa: { run: "npm test", max_visits: 3, next: { pass: review, fail: fix, exhausted: finisher } }
-  fix: { agent: coder, session: continue, prompt: fix, next: self_qa }
+  fix: { agent: coder, session: continue, prompt: fix, max_visits: 4, next: { done: self_qa, exhausted: wait_owner } }
   finisher: { agent: designer, prompt: finisher, next: review }
   review:
     agent: reviewer

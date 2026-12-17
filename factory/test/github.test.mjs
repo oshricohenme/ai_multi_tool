@@ -74,7 +74,18 @@ test('readState reports unreadable', async () => {
 
 test('gh failure throws TrackerError', async () => {
   const exec = async () => ({ code: 1, stdout: '', stderr: 'API rate limit exceeded' })
-  await assert.rejects(makeGithub({ repo: 'o/r', owner: 'me', exec }).findIssues('x'), err => err.name === 'TrackerError' && /rate limit/.test(err.message))
+  await assert.rejects(makeGithub({ repo: 'o/r', owner: 'me', bot: 'b', exec }).findIssues('x'), err => err.name === 'TrackerError' && /rate limit/.test(err.message))
+})
+
+test('the tracker needs the bot login', () => {
+  assert.throws(() => makeGithub({ repo: 'o/r', owner: 'me', exec: async () => ({ code: 0, stdout: '' }) }), /bot/)
+})
+
+test('prForBranch ignores pull requests from forks', async () => {
+  const rec = recorder([['pr list', { stdout: JSON.stringify([{ number: 9, isCrossRepository: true }, { number: 10, isCrossRepository: false }]) }]])
+  assert.equal(await gh(rec).prForBranch('issue-5'), 10)
+  const rec2 = recorder([['pr list', { stdout: JSON.stringify([{ number: 9, isCrossRepository: true }]) }]])
+  assert.equal(await gh(rec2).prForBranch('issue-5'), null)
 })
 
 test('no project, setLane is a no-op', async () => {

@@ -57,6 +57,7 @@ test('next forms', async () => {
   assert.equal(await nextStep({ next: 'b' }, 'done', facts(), no), 'b')
   assert.equal(await nextStep({ next: 'b' }, 'failed', facts(), no), null)
   assert.equal(await nextStep({ next: 'b' }, 'conflict', facts(), no), null)
+  assert.equal(await nextStep({ next: 'b' }, 'exhausted', facts(), no), null)
   assert.equal(await nextStep({ next: { ready: 'merge' } }, 'ready', facts(), no), 'merge')
   assert.equal(await nextStep({ next: { ready: 'merge' } }, 'failed', facts(), no), null)
   const list = { next: [{ when: { outcome: 'ready', labels: ['risky'] }, go: 'owner_review' }, { when: { outcome: 'ready' }, go: 'merge' }, { else: 'fix' }] }

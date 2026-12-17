@@ -26,6 +26,14 @@ test('broken marker is unreadable', () => {
   assert.equal(decodeState('<!-- factory-state {"v":2} -->').error, 'unreadable')
 })
 
+test('a state missing fields or with an unsafe branch is unreadable', () => {
+  assert.equal(decodeState('<!-- factory-state {"v":1,"issue":1,"step":"code"} -->').error, 'unreadable')
+  const bad = { ...newState(1, 'code', '../../etc') }
+  assert.equal(decodeState(encodeState(bad)).error, 'unreadable')
+  assert.equal(decodeState(encodeState({ ...newState(1, 'code', '-x') })).error, 'unreadable')
+  assert.equal(decodeState(encodeState(newState(1, 'code', 'feature/issue-1'))).error, null)
+})
+
 test('human summary line', () => {
   const s = { ...newState(7, 'code', 'issue-7'), visits: { code: 2 } }
   assert.match(encodeState(s), /step `code` · visit 2/)

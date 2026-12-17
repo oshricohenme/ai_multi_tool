@@ -89,7 +89,8 @@ steps:
     agent: coder
     session: continue
     prompt: fix
-    next: commit
+    max_visits: 6               # every fix round, from tests, review, a failed commit or /fix
+    next: { done: commit, exhausted: wait_owner }
 
   review:
     agent: reviewer
