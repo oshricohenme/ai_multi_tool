@@ -1,7 +1,10 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 // Task 5: GitHub tracker over gh. exec is a recorder; nothing reaches GitHub.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { makeGithub, ownerCommands } from '../bin/github.mjs'
+import { makeGithub, ownerCommands, ghExec } from '../bin/github.mjs'
 import { newState, encodeState } from '../bin/state.mjs'
 
 function recorder(replies = []) {
@@ -121,4 +124,13 @@ test('prStatus reads mergeable and checks', async () => {
   assert.deepEqual(await gh(rec2).prStatus(42), { state: 'OPEN', mergeable: false, checksGreen: false })
   const rec3 = recorder([['pr view', { stdout: JSON.stringify({ state: 'OPEN', mergeable: 'UNKNOWN', statusCheckRollup: [] }) }]])
   assert.equal((await gh(rec3).prStatus(42)).mergeable, null)
+})
+
+test('gh exiting before it reads its input is a failed call, not a crash', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-gh-')), PATH = process.env.PATH
+  fs.writeFileSync(path.join(dir, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  process.env.PATH = dir + path.delimiter + PATH
+  t.after(() => { process.env.PATH = PATH })
+  const r = await ghExec(null)(['api', 'user'], { input: 'x'.repeat(5_000_000) })
+  assert.equal(r.code, 1)
 })

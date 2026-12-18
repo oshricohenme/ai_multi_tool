@@ -16,6 +16,7 @@ export function ghExec(tokenEnv) {
     child.stderr.on('data', d => { stderr += d })
     child.on('error', e => resolve({ code: 127, stdout, stderr: e.message }))
     child.on('close', code => resolve({ code, stdout, stderr }))
+    child.stdin.on('error', () => {})   // gh may exit before reading its input (EPIPE); its exit code tells the story
     child.stdin.end(opts.input ?? '')
   })
 }
