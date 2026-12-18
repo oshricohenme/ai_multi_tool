@@ -15,6 +15,27 @@ In Claude Code (2.1.275 or later):
 
 The CLI is `node <plugin>/bin/factory.mjs`; put an alias named `factory` on your PATH for the commands below.
 
+## Try an unmerged branch in another repo
+
+Nothing here touches the installed plugins, and every merge waits for your `/pass`.
+
+```sh
+git clone -b factory-engine https://github.com/oshricohenme/ai_multi_tool ~/factory-src
+ln -s ~/factory-src/factory/bin/factory.mjs ~/.local/bin/factory     # any folder on your PATH
+
+cd ~/code/some-repo
+factory init && factory validate      # then edit factory.yml: self_qa, worktree.base, agents
+gh label create approved              # then put it on one small issue
+factory run                           # in this terminal; Ctrl-C stops it
+claude --plugin-dir ~/factory-src/factory     # optional: /factory and the status line
+```
+
+A new worktree has no installed dependencies, so `self_qa` usually needs them first: `npm ci && npm test --silent`.
+Without `FACTORY_GH_TOKEN` the engine acts as your own `gh` login, which is fine for a trial.
+
+To undo it: `factory stop`, `rm ~/.local/bin/factory`, delete `factory.yml`, `~/.factory` and the worktrees
+(`git worktree remove ../worktrees/issue-N`), and close the PR.
+
 ## Start
 
 ```sh
@@ -35,7 +56,8 @@ and issues waiting on you.
 - Each issue's state lives in one bot comment on the issue (`<!-- factory-state ... -->`), edited in place. Delete it
   to start the issue over. `~/.factory/` (or `FACTORY_HOME`) holds only logs.
 - Agent steps run the agent CLI headless with a run token for the engine's MCP endpoint (`get_step`, `status`,
-  `report`) on 127.0.0.1. Agents get no GitHub token and may not commit, push or call `gh`.
+  `report`) on 127.0.0.1. Agents get no GitHub token and may not commit, push or call `gh`. They skip your
+  personal plugins and MCP servers; Codex also skips its default model, so name one in the profile if you want it.
 - Routing is a lookup: `next` (a step, a map of outcomes, or a `when` list), `choose` (pick agent, model, effort and
   prompt by labels, files, title, ...), `until` (loop an agent until a check passes), `max_visits` (`exhausted`).
 - Waiting at a gate (`wait`, `pr_merge approve: human`) holds no seat; everything else keeps moving.

@@ -1,3 +1,6 @@
+import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
+import os from 'node:os'
 // Task 1: factory.yml loading and validation.
 // Run: node --test factory/test/config.test.mjs
 import test from 'node:test'
@@ -5,7 +8,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { parse } from '../bin/vendor/yaml.mjs'
-import { validateConfig, stepGraph } from '../bin/config.mjs'
+import { loadConfig, validateConfig, stepGraph } from '../bin/config.mjs'
 
 const dir = path.join(import.meta.dirname, 'fixtures')
 const starter = () => parse(fs.readFileSync(path.join(dir, 'starter.yml'), 'utf8'))
@@ -139,4 +142,19 @@ test('stepGraph', () => {
   const { config, errors } = validateConfig(raw, dir)
   assert.deepEqual(errors, [])
   assert.equal(stepGraph(config), 'a -> done: b\nb -> pass: done, fail: a')
+})
+
+test('the starter commit step fails when the agent left nothing to commit', () => {
+  const { run } = loadConfig(fileURLToPath(new URL('../templates/factory.yml', import.meta.url))).steps.commit
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-commit-'))
+  const env = { ...process.env, FACTORY_BASE: 'main', FACTORY_ISSUE: '7', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' }
+  const sh = cmd => spawnSync('sh', ['-c', cmd], { cwd: dir, env, encoding: 'utf8' })
+  sh('git init -q -b main && echo a > a && git add a && git commit -q -m init && git update-ref refs/remotes/origin/main HEAD && git checkout -q -b issue-7 && echo b > a')
+  const r = sh(run)
+  assert.notEqual(r.status, 0)
+  assert.match(r.stdout, /nothing was committed/)
+  sh('git add a')
+  assert.equal(sh(run).status, 0)
+  assert.equal(sh('git log -1 --format=%s').stdout.trim(), 'factory: issue #7')
+  assert.equal(sh(run).status, 0)   // a later round with no new change still passes
 })

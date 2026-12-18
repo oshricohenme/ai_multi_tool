@@ -67,9 +67,29 @@ test('no GitHub access for agents', () => {
   assert.equal(env.PATH, '/bin')
 })
 
+test('codex may call the factory tools unattended and loads no personal config', () => {
+  for (const sessionId of [null, 'th-1']) {
+    const { argv } = buildRun({ cli: 'codex' }, { ...base, sessionId })
+    assert.ok(has(argv, '-c', 'mcp_servers.factory.default_tools_approval_mode="approve"'))
+    assert.ok(argv.includes('--ignore-user-config'))
+  }
+})
+
+test('codex may write the git folders it needs to stage files', () => {
+  const { argv } = buildRun({ cli: 'codex' }, { ...base, gitRoots: ['/r/.git/worktrees/issue-1', '/r/.git/objects'] })
+  assert.ok(has(argv, '-c', 'sandbox_workspace_write.writable_roots=["/r/.git/worktrees/issue-1","/r/.git/objects"]'))
+  assert.ok(!buildRun({ cli: 'codex' }, base).argv.some(a => a.includes('writable_roots')))
+})
+
 test('parseResult claude', () => {
   assert.deepEqual(parseResult({ cli: 'claude' }, 'noise\n{"type":"result","session_id":"abc","total_cost_usd":0.12}\n'), { sessionId: 'abc', costUsd: 0.12 })
   assert.deepEqual(parseResult({ cli: 'claude' }, 'not json'), { sessionId: null, costUsd: null })
+})
+
+test('parseResult claude with verbose on prints one array', () => {
+  const out = JSON.stringify([{ type: 'system', subtype: 'init', session_id: 'abc' }, { type: 'assistant', session_id: 'abc' },
+    { type: 'result', session_id: 'abc', total_cost_usd: 0.04 }]) + '\n'
+  assert.deepEqual(parseResult({ cli: 'claude' }, out), { sessionId: 'abc', costUsd: 0.04 })
 })
 
 test('parseResult codex', () => {

@@ -5,8 +5,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { validateConfig } from '../bin/config.mjs'
-import { createEngine, spawnProcess } from '../bin/engine.mjs'
-import { spawn } from 'node:child_process'
+import { createEngine, spawnProcess, gitStageRoots } from '../bin/engine.mjs'
+import { spawn, execFileSync } from 'node:child_process'
 import { startMcp } from '../bin/mcp.mjs'
 import { newState, encodeState } from '../bin/state.mjs'
 import { makeFakeTracker } from './fixtures/fake-tracker.mjs'
@@ -392,4 +392,15 @@ test('spawnProcess does not wait on a background child holding stdout', async ()
   const p = spawnProcess(['sh', '-c', 'sleep 30 & echo hi'], { cwd: os.tmpdir(), env: process.env, exitGraceMs: 50 })
   const r = await p.done
   assert.equal(r.stdout, 'hi\n')
+})
+
+test('gitStageRoots gives a worktree its own git folder and the objects, never the whole .git', async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'factory-git-')))
+  const git = (...a) => execFileSync('git', a, { cwd: path.join(dir, 'r'), stdio: 'pipe' })
+  fs.mkdirSync(path.join(dir, 'r'))
+  git('init', '-q', '-b', 'main'); git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x')
+  git('worktree', 'add', '-q', '-b', 'issue-1', '../wt')
+  assert.deepEqual(await gitStageRoots(path.join(dir, 'wt')), [path.join(dir, 'r/.git/worktrees/wt'), path.join(dir, 'r/.git/objects')])
+  assert.deepEqual(await gitStageRoots(path.join(dir, 'r')), [])
+  assert.deepEqual(await gitStageRoots(dir), [])
 })

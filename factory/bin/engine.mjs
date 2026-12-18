@@ -57,6 +57,15 @@ export function killOrphan({ pid, cmd }) {
   } catch { return false }
 }
 
+// A worktree's index and objects live in the main checkout's .git, outside the folder Codex's sandbox lets an agent
+// write. These two are what 'git add' needs; hooks, config and branches stay locked.
+export function gitStageRoots(cwd) {
+  return new Promise(r => execFile('git', ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { cwd }, (e, out) => {
+    const [own, common] = e ? [] : out.trim().split('\n')
+    r(common && own !== common ? [own, path.join(common, 'objects')] : [])
+  }))
+}
+
 // Files changed in a worktree against the base branch, including untracked ones.
 export function gitFiles(cwd, base) {
   const git = args => new Promise(r => execFile('git', args, { cwd }, (e, out) => r(e ? [] : out.split('\n').filter(Boolean))))
@@ -181,7 +190,8 @@ export function createEngine({ config, tracker, home, repoDir, startMcp, runComm
     run.payload = { issue: ctx.issue, step: name, prompt: render(promptText(promptName), ctx).text, outcomes, worktree: cwdOf(e),
       branch: s.branch, base: ctx.base, pr: s.pr, until: e.until || null, command: s.command || null, answer: s.answer || null }
     const token = mcp.issueToken(run)
-    const { argv, env, files } = buildRun(profile, { prompt: render(config.prompts.bootstrap, ctx).text, sessionId, mcpUrl: mcp.url, token,
+    const gitRoots = profile.cli === 'codex' ? await gitStageRoots(cwdOf(e)) : []
+    const { argv, env, files } = buildRun(profile, { gitRoots, prompt: render(config.prompts.bootstrap, ctx).text, sessionId, mcpUrl: mcp.url, token,
       mcpConfigFile: path.join(dir, 'mcp.json'), pluginDir, tokenEnv: config.tracker.token_env })
     for (const [f, c] of Object.entries(files)) fs.writeFileSync(f, c, { mode: 0o600 })
     e.agentName = profile.name

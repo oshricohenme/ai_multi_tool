@@ -7,7 +7,8 @@
 //   --bare would also skip CLAUDE.md and memory, but it stops keychain/OAuth sign-in, so it is opt-in (profile.bare).
 // codex: exec [resume <id>] --json, -m, -c model_reasoning_effort="...", -c sandbox_mode="...",
 //   -c mcp_servers.<name>.url / .bearer_token_env_var for a streamable HTTP MCP server, thread id from the
-//   thread.started JSONL event.
+//   thread.started JSONL event. --ignore-user-config keeps out the owner's MCP servers, plugins and default model
+//   (sign-in still works); set model in the profile to pick one.
 import { render } from './template.mjs'
 
 const DENIED = ['Agent', 'Task', 'Workflow', 'Bash(git commit:*)', 'Bash(git push:*)', 'Bash(gh:*)', 'Bash(git merge:*)', 'Bash(git rebase:*)']
@@ -28,7 +29,7 @@ export function agentEnv(baseEnv, tokenEnv, mcpUrl, token) {
 }
 
 // -> { argv, env, files }: files are { path: content } the engine writes (0600) before starting the run.
-export function buildRun(profile, { prompt, sessionId = null, mcpUrl, token, mcpConfigFile, pluginDir, tokenEnv, baseEnv = process.env }) {
+export function buildRun(profile, { prompt, sessionId = null, mcpUrl, token, mcpConfigFile, pluginDir, tokenEnv, gitRoots = [], baseEnv = process.env }) {
   const env = agentEnv(baseEnv, tokenEnv, mcpUrl, token)
   const extra = profile.args || []
   const model = profile.model, effort = profile.effort
@@ -37,11 +38,13 @@ export function buildRun(profile, { prompt, sessionId = null, mcpUrl, token, mcp
     return { argv, env, files: {} }
   }
   if (profile.cli === 'codex') {
-    const argv = ['codex', 'exec', ...(sessionId ? ['resume', sessionId] : []), '--json']
+    const argv = ['codex', 'exec', ...(sessionId ? ['resume', sessionId] : []), '--json', '--ignore-user-config']
     if (model) argv.push('-m', model)
     if (effort) argv.push('-c', `model_reasoning_effort="${effort}"`)
     argv.push('-c', `sandbox_mode="${profile.sandbox || 'workspace-write'}"`)
-    argv.push('-c', `mcp_servers.factory.url="${mcpUrl}"`, '-c', 'mcp_servers.factory.bearer_token_env_var="FACTORY_RUN_TOKEN"')
+    if (gitRoots.length) argv.push('-c', `sandbox_workspace_write.writable_roots=${JSON.stringify(gitRoots)}`)
+    argv.push('-c', `mcp_servers.factory.url="${mcpUrl}"`, '-c', 'mcp_servers.factory.bearer_token_env_var="FACTORY_RUN_TOKEN"',
+      '-c', 'mcp_servers.factory.default_tools_approval_mode="approve"')   // exec can't ask, so without this every factory call is refused
     argv.push(...extra, prompt)
     return { argv, env, files: {} }
   }
@@ -62,12 +65,13 @@ export function buildRun(profile, { prompt, sessionId = null, mcpUrl, token, mcp
   throw new Error(`agent profile needs cli (claude, codex) or command`)
 }
 
+// One object per line, or one line holding an array of them (claude prints that when 'verbose' is on in its settings).
 function jsonLines(stdout) {
   const out = []
   for (const line of String(stdout).split('\n')) {
     const t = line.trim()
-    if (!t.startsWith('{')) continue
-    try { out.push(JSON.parse(t)) } catch {}
+    if (!/^[{[]/.test(t)) continue
+    try { out.push(...[].concat(JSON.parse(t)).filter(x => x && typeof x === 'object')) } catch {}
   }
   return out
 }
