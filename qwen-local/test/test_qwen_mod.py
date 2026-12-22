@@ -191,6 +191,10 @@ class Mod(unittest.TestCase):
         self.repo_settings({})
         self.mod('set', 'send.nothing', 'off', code=2)
 
+    def test_no_skill_takes_the_name_of_the_command(self):
+        # Claude Code refuses /qwen when the plugin has a skill called qwen, and the whole start-up hook goes with it
+        self.assertNotIn('qwen', os.listdir(os.path.join(os.path.dirname(os.path.dirname(MOD)), 'skills')))
+
     def test_setup_shows_its_plan_first(self):
         os.remove(os.path.join(self.d, 'models/org/small'))
         r = self.mod('setup')

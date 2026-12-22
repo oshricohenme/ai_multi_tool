@@ -1,5 +1,5 @@
 ---
-name: qwen
+name: delegate
 description: Use the local Qwen instead of your own context - qwen_ask for one question about known logs, files or images, qwen_do to hand over a whole job such as reading many files, writing a small piece of code or searching the web. Use before reading long logs, sweeping a lot of files, doing web research, or typing out a small self-contained change.
 ---
 
