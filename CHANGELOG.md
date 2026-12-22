@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **New plugin: qwen-local.** Runs Splash (from Homebrew) with a 4-bit or 6-bit Qwen, gives Claude `qwen_ask` and
+  `qwen_do`, and shows what was sent, thought, returned and saved in a pane and the status line. What may be sent, and an
+  engine of your own, are set per repo in `.claude/qwen.json`.
+
 - **Every coding agent.** The statement also reads Codex, opencode and Gemini CLI sessions. Period
   statements gain a "By coding agent" table, and session statements name their agent.
   `--session latest` picks the session written to last.

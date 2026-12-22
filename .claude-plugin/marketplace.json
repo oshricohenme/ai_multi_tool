@@ -8,9 +8,14 @@
       "name": "token-accounting-statement",
       "source": "./token-accounting-statement",
       "description": "Token Accounting Statement: what Claude Code spends, laid out like a bank statement and kept live while a session runs. Every request, the context balance, the reason for each change, and what it cost"
+    },
+    {
+      "name": "qwen-local",
+      "source": "./qwen-local",
+      "description": "Local Qwen for Claude Code: runs Splash on your Mac, hands reading, logs, images, web research and small code jobs to Qwen, and counts the tokens it saves"
     }
   ],
   "metadata": {
-    "description": "Open-source tools for Claude Code and other AI coding agents by Oshri Cohen. Token Accounting Statement: what every Claude Code session spends, as a bank statement."
+    "description": "Open-source tools for Claude Code and other AI coding agents by Oshri Cohen. Token Accounting Statement: what every Claude Code session spends, as a bank statement. qwen-local: a local Qwen that does the reading for Claude, and what it saves."
   }
 }
