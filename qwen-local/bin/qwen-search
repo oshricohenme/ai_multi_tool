@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""qwen-search "query" : top web results (title, URL, snippet) from DuckDuckGo's lite page. No key needed.
+Exit 1 when nothing parses (blocked, or the page changed). Self-check: qwen-search --self-test"""
+import html, re, sys, urllib.parse, urllib.request
+
+def parse(page):
+    clean = lambda s: html.unescape(re.sub(r'<[^>]+>', '', s)).strip()
+    links = [(html.unescape(u), clean(t)) for u, t in re.findall(r'<a [^>]*href="([^"]+)" class=.result-link.>(.*?)</a>', page, re.S)]
+    out = []
+    # split per result so a missing snippet cannot shift the others
+    for (u, t), chunk in zip(links, re.split(r'class=.result-link.>', page)[1:]):
+        m = re.search(r"class=.result-snippet.>(.*?)</td>", chunk, re.S)
+        if 'duckduckgo.com/y.js' not in u:   # ads
+            out.append((t, u, clean(m.group(1)) if m else ''))
+    return out
+
+if sys.argv[1:] == ['--self-test']:
+    a = '''<a rel="nofollow" href="https://a.b/?x=1&amp;y=2" class='result-link'>A &amp; B</a>'''
+    assert parse(a + a + "<td class='result-snippet'> <b>hi</b> there</td>") == [
+        ('A & B', 'https://a.b/?x=1&y=2', ''), ('A & B', 'https://a.b/?x=1&y=2', 'hi there')]
+    sys.exit(print('ok'))
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+req = urllib.request.Request('https://lite.duckduckgo.com/lite/', urllib.parse.urlencode({'q': ' '.join(sys.argv[1:])}).encode(),
+                             {'User-Agent': 'qwen-search/1.0'})
+try:
+    found = parse(urllib.request.urlopen(req, timeout=20).read().decode('utf-8', 'replace'))
+except OSError as e:
+    sys.exit('qwen-search: %s' % e)
+if not found:
+    sys.exit('qwen-search: no results parsed (search blocked, or no match)')
+for t, u, s in found[:8]:
+    print('%s\n%s\n%s\n' % (t, u, s))

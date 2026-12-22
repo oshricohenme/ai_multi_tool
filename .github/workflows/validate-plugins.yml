@@ -19,6 +19,9 @@ jobs:
       - run: node --check token-accounting-statement/bin/statement.mjs && node --check token-accounting-statement/bin/account.mjs && node --check token-accounting-statement/bin/render.mjs && node --check token-accounting-statement/bin/agents.mjs
       - run: node --test token-accounting-statement/test/statement.test.mjs
       - run: claude plugin test token-accounting-statement
+      - run: claude plugin validate qwen-local
+      - run: claude plugin test qwen-local
+      - run: python3 -m unittest discover -s qwen-local/test
       - run: shellcheck -s sh install.sh
       - name: install.sh, without Claude Code, into an empty home
         run: |

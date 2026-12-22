@@ -10,6 +10,7 @@ in its own folder and installs on its own. The repo is also a Claude Code plugin
 | Tool | What it does |
 |------|--------------|
 | [Token Accounting Statement](#token-accounting-statement) | What every coding agent session spends (Claude Code, Codex, opencode, Gemini CLI), itemized like a bank statement. |
+| [qwen-local](qwen-local/README.md) | A local Qwen on Splash that does the reading, logs, images, web research and small code jobs for Claude Code, and counts the tokens it saves. |
 
 More tools will be added here as they're released.
 

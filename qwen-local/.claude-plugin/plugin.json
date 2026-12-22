@@ -1,0 +1,24 @@
+{
+  "name": "qwen-local",
+  "version": "1.0.0",
+  "description": "Local Qwen for Claude Code: runs Splash on your Mac, hands reading, logs, images, web research and small code jobs to Qwen, and counts the tokens it saves.",
+  "author": {
+    "name": "Oshri Cohen"
+  },
+  "homepage": "https://github.com/oshricohenme/ai_multi_tool",
+  "repository": "https://github.com/oshricohenme/ai_multi_tool",
+  "license": "MIT",
+  "network": {
+    "hosts": ["127.0.0.1", "localhost", "lite.duckduckgo.com"]
+  },
+  "keywords": [
+    "qwen",
+    "splash",
+    "local",
+    "tokens",
+    "offload",
+    "mlx",
+    "apple-silicon"
+  ],
+  "types": "./types/index.d.ts"
+}
